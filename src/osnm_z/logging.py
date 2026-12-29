@@ -7,14 +7,13 @@ import os
 import re
 import shutil
 import sys
-import time
 import unicodedata
 from collections.abc import Awaitable
 from datetime import UTC, datetime
 from enum import Enum
 from typing import TextIO
 
-from .scheduling import NANOSECONDS_PER_SECOND
+from .scheduling import NANOSECONDS_PER_SECOND, utc_now_ns
 
 SPINNER_FRAMES = ("⣾", "⣽", "⣻", "⢿", "⡿", "⣟", "⣯", "⣷")
 SPINNER_INTERVAL = 0.08
@@ -58,7 +57,7 @@ def styled(
 
 
 def utc_timestamp() -> str:
-    return _format_utc_timestamp(datetime.now(UTC))
+    return utc_timestamp_at_unix_ns(utc_now_ns())
 
 
 def utc_timestamp_at_unix_ns(timestamp_ns: int) -> str:
@@ -193,7 +192,7 @@ async def animate[T](
 def _progress_message(message: str, countdown_utc_ns: int | None) -> str:
     if countdown_utc_ns is None:
         return message
-    remaining_ns = max(0, countdown_utc_ns - time.time_ns())
+    remaining_ns = max(0, countdown_utc_ns - utc_now_ns())
     seconds = (remaining_ns + NANOSECONDS_PER_SECOND - 1) // NANOSECONDS_PER_SECOND
     hours, seconds = divmod(seconds, 3_600)
     minutes, seconds = divmod(seconds, 60)

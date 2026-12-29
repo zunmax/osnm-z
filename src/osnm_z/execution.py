@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import time
 from dataclasses import dataclass, field, replace
 
 from eth_utils.currency import from_wei
@@ -15,7 +14,11 @@ from .action_retry import (
     private_action_retry_message,
     retry_committed_operation,
 )
-from .chain import SINGLE_RPC_WARMUP_TIMEOUT_SECONDS, ChainGateway
+from .chain import (
+    ENDPOINT_PREPARATION_TOTAL_TIMEOUT_SECONDS,
+    SINGLE_RPC_WARMUP_TIMEOUT_SECONDS,
+    ChainGateway,
+)
 from .concurrency import gather_fail_fast
 from .config import AppConfig, ChainConfig
 from .domain import PhaseWindow
@@ -34,10 +37,12 @@ from .launch_timing import (
     funding_check_deadline,
     next_private_action_request_ns,
     nonce_refresh_window,
+    opening_request_times_ns,
     preparation_deadline,
     rewarm_submission_endpoint,
     warm_submission_endpoint,
 )
+from .network_time import wait_until_utc_synchronized
 from .opensea import WalletOpenSeaClient
 from .opensea_protocol import (
     CollectionMetadata,
@@ -66,7 +71,8 @@ from .scheduling import (
     NANOSECONDS_PER_MILLISECOND,
     NANOSECONDS_PER_SECOND,
     LaunchClock,
-    SystemUtcClock,
+    is_network_utc,
+    utc_now_ns,
     validate_utc_timestamp_ns,
     wait_until_utc_ns,
 )
@@ -101,8 +107,15 @@ class MintExecutionContext:
     gas_limit: int
     public_mint_target: str | None
     authentication_task: asyncio.Task[None] | None = None
-    system_clock: SystemUtcClock = field(default_factory=SystemUtcClock)
     mint_data_preparation_task: asyncio.Task[None] | None = None
+    mint_data_request_tasks: list[asyncio.Task[MintDataAnswer]] = field(default_factory=list)
+    launch_sign_in_task: asyncio.Task[bool] | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class MintDataAnswer:
+    requested_at_ns: int
+    result: MintTransactionAction | ProtocolError
 
 
 @dataclass(frozen=True, slots=True)
@@ -136,24 +149,28 @@ async def execute_mint_phase(context: MintExecutionContext) -> TransactionExecut
             validate_utc_timestamp_ns(stage_start_nanoseconds(context.selected_stage)),
             PRIVATE_PREPARATION_LEAD_SECONDS * NANOSECONDS_PER_SECOND,
         )
-        preparation_clock = LaunchClock(preparation_utc_ns)
         await logging.animate(
             f"Waiting for {selected_stage_name} preparation window",
-            preparation_clock.wait_until_lead_ns(),
+            wait_until_utc_synchronized(preparation_utc_ns),
             countdown_utc_ns=stage_start_nanoseconds(context.selected_stage),
         )
     try:
         return await _run_mint_launch(context)
     finally:
-        preparation_tasks = tuple(
+        background_tasks = tuple(
             task
-            for task in (context.authentication_task, context.mint_data_preparation_task)
+            for task in (
+                context.authentication_task,
+                context.mint_data_preparation_task,
+                context.launch_sign_in_task,
+                *context.mint_data_request_tasks,
+            )
             if task is not None
         )
-        for task in preparation_tasks:
+        for task in background_tasks:
             if not task.done() and not task.cancelling():
                 task.cancel()
-        await asyncio.gather(*preparation_tasks, return_exceptions=True)
+        await asyncio.gather(*background_tasks, return_exceptions=True)
 
 
 async def _run_mint_launch(context: MintExecutionContext) -> TransactionExecutionResult:
@@ -166,9 +183,11 @@ async def _run_mint_launch(context: MintExecutionContext) -> TransactionExecutio
         if context.is_scheduled and not is_public
         else None
     )
+    # With little time left, finishing preparation slightly late is better than stopping the mint.
     if (
         preparation_deadline_ns is not None
-        and preparation_deadline_ns <= context.system_clock.now_ns()
+        and preparation_deadline_ns - utc_now_ns()
+        < ENDPOINT_PREPARATION_TOTAL_TIMEOUT_SECONDS * NANOSECONDS_PER_SECOND
     ):
         preparation_deadline_ns = None
     logging.info(f"Preparing {selected_stage_name}.")
@@ -260,7 +279,7 @@ async def _run_mint_launch(context: MintExecutionContext) -> TransactionExecutio
     if has_refresh_window:
         await logging.animate(
             "Waiting for the scheduled funding check",
-            launch_clock.wait_until_lead_ns(max(0, launch_utc_ns - funding_check_utc_ns)),
+            wait_until_utc_synchronized(funding_check_utc_ns),
             countdown_utc_ns=launch_utc_ns,
         )
         balance = await retry_wallet_balance(
@@ -302,7 +321,7 @@ async def _run_mint_launch(context: MintExecutionContext) -> TransactionExecutio
                         context.metadata,
                         wallet,
                         _require_public_mint_target(context),
-                        context.system_clock.now_ns(),
+                        utc_now_ns(),
                     ),
                     public_context_result.config.end_time,
                     context.config.opensea.attempts,
@@ -401,7 +420,7 @@ async def _run_mint_launch(context: MintExecutionContext) -> TransactionExecutio
             # Join background preparation cleanup on exit, not before the mint-data request.
             if context.authentication_task is not None:
                 logging.warn("Early sign-in unavailable; the mint request can reauthenticate.")
-        action = await request_single_wallet_action_hot(context, wallet, launch_clock)
+        action = await request_single_wallet_action_hot(context, wallet)
         validate_private_mint_action(
             action,
             context.metadata.drop_address,
@@ -418,6 +437,9 @@ async def _run_mint_launch(context: MintExecutionContext) -> TransactionExecutio
             scheduled=context.is_scheduled,
         )
         prepared = prepare_mint_submission(submission_context, action, inputs)
+        # OpenSea can answer just before the start, when an included mint would still revert.
+        if context.is_scheduled and is_network_utc():
+            await wait_until_utc_ns(launch_utc_ns)
     assert prepared is not None
     return await submit_prepared_mint(submission_context, prepared)
 
@@ -480,7 +502,7 @@ async def prepare_single_public_launch(
                 context.metadata,
                 wallet,
                 public_mint_target,
-                context.system_clock.now_ns(),
+                utc_now_ns(),
             ),
             None,
             context.config.opensea.attempts,
@@ -500,7 +522,7 @@ async def prepare_single_public_launch(
     broadcast_plan = public_mint_broadcast_plan(
         public_context.config,
         context.config.scheduling.public_mint_broadcast_offset_ms,
-        context.system_clock.now_ns(),
+        utc_now_ns(),
     )
     return PublicMintLaunchSnapshot(
         action,
@@ -524,67 +546,131 @@ def _validate_public_t10_window(
 async def request_single_wallet_action_hot(
     context: MintExecutionContext,
     wallet: str,
-    launch_clock: LaunchClock | None = None,
 ) -> MintTransactionAction:
-    attempt_limit = context.config.opensea.calldata_attempts
-    now_ns = launch_clock.now_ns if launch_clock is not None else time.time_ns
-    starts_at_ns = stage_start_nanoseconds(context.selected_stage)
-    ensure_mint_not_expired(launch_clock, context.phase.ends_at)
+    ensure_mint_not_expired(context.phase.ends_at)
     remaining = (
         None
         if context.phase.ends_at is None
-        else max(0.0, context.phase.ends_at - now_ns() / NANOSECONDS_PER_SECOND)
+        else max(0.0, context.phase.ends_at - utc_now_ns() / NANOSECONDS_PER_SECOND)
     )
     try:
         async with asyncio.timeout(remaining):
-            next_request_ns = 0
-            for attempt in range(1, attempt_limit + 1):
-                await wait_until_utc_ns(next_request_ns)
-                ensure_mint_not_expired(launch_clock, context.phase.ends_at)
-                requested_at_ns = now_ns()
-                retry_after_seconds: float | None = None
-                try:
-                    action = await context.client.mint_transaction_action(
-                        context.metadata, wallet, context.quantity
-                    )
-                except ProtocolError as error:
-                    classification = classify_private_action_retry(
-                        error,
-                        requested_at_ns
-                        >= starts_at_ns
-                        + PRIVATE_STAGE_SWITCH_GRACE_SECONDS * NANOSECONDS_PER_SECOND,
-                    )
-                    if (
-                        classification is PrivateActionRetryDisposition.TERMINAL
-                        or attempt == attempt_limit
-                    ):
-                        raise
-                    retry_after_seconds = error.retry_after_seconds
-                    logging.warn(private_action_retry_message(classification))
-                    if (
-                        classification is PrivateActionRetryDisposition.REAUTHENTICATE
-                        and await _reauthenticate_during_launch(context, wallet)
-                    ):
-                        next_request_ns = 0
-                        continue
-                else:
-                    ensure_mint_not_expired(launch_clock, context.phase.ends_at)
-                    if mint_action_stage_index(action) == context.selected_stage.stage_index:
-                        return action
-                    selected_name = stage_name(context.selected_stage)
-                    if attempt == attempt_limit:
-                        raise MintError(f"OpenSea did not return mint data for {selected_name}")
-                    logging.warn(f"OpenSea returned another stage; retrying for {selected_name}.")
-                next_request_ns = next_private_action_request_ns(
-                    requested_at_ns,
-                    now_ns(),
-                    starts_at_ns,
-                    context.config.opensea.retry_interval_ms,
-                    retry_after_seconds,
-                )
+            return await _first_selected_stage_action(context, wallet)
     except TimeoutError as error:
         raise MintError("selected stage ended while requesting OpenSea mint data") from error
-    raise AssertionError("bounded mint-data retry loop did not return")
+
+
+async def _first_selected_stage_action(
+    context: MintExecutionContext, wallet: str
+) -> MintTransactionAction:
+    """Overlap requests around the opening, then retry singly, until one returns this stage."""
+    attempt_limit = context.config.opensea.calldata_attempts
+    starts_at_ns = stage_start_nanoseconds(context.selected_stage)
+    stage_switch_ends_ns = (
+        starts_at_ns + PRIVATE_STAGE_SWITCH_GRACE_SECONDS * NANOSECONDS_PER_SECOND
+    )
+    # Overlapping requests on a wrong clock could spend the request allowance before the opening.
+    send_times_ns = (
+        opening_request_times_ns(starts_at_ns, utc_now_ns(), context.client.fastest_round_trip_ns)
+        if is_network_utc()
+        else [0]
+    )
+    selected_name = stage_name(context.selected_stage)
+    retry_interval_ms = context.config.opensea.retry_interval_ms
+    requests = context.mint_data_request_tasks
+    last_error: ProtocolError | MintError
+    last_error = MintError(f"OpenSea did not return mint data for {selected_name}")
+    sign_in: asyncio.Task[bool] | None = None
+    sign_in_ended_ns = 0
+    next_request_ns = 0
+    while True:
+        for send_at_ns in send_times_ns:
+            requests.append(asyncio.create_task(_request_mint_data(context, wallet, send_at_ns)))
+        send_times_ns = []
+        pending = {request for request in requests if not request.done()}
+        await asyncio.wait(
+            pending if sign_in is None else {*pending, sign_in},
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+        ensure_mint_not_expired(context.phase.ends_at)
+        answers = [request.result() for request in pending if request.done()]
+        for answer in answers:
+            if isinstance(answer.result, MintTransactionAction) and _is_selected_stage_action(
+                context, answer.result, answer.requested_at_ns >= stage_switch_ends_ns
+            ):
+                for request in pending:
+                    request.cancel()
+                return answer.result
+        if sign_in is not None and sign_in.done():
+            sign_in_ended_ns = utc_now_ns()
+            retry_delay_ms = 0 if sign_in.result() else retry_interval_ms
+            next_request_ns = sign_in_ended_ns + retry_delay_ms * NANOSECONDS_PER_MILLISECOND
+            sign_in = None
+        for answer in answers:
+            retry_after_seconds: float | None = None
+            if isinstance(answer.result, ProtocolError):
+                last_error = answer.result
+                classification = classify_private_action_retry(
+                    answer.result, answer.requested_at_ns >= stage_switch_ends_ns
+                )
+                if classification is PrivateActionRetryDisposition.TERMINAL:
+                    raise answer.result
+                if classification is PrivateActionRetryDisposition.REAUTHENTICATE:
+                    # Requests sent before the last sign-in ended say nothing about the new session.
+                    if sign_in is None and answer.requested_at_ns >= sign_in_ended_ns:
+                        logging.warn(private_action_retry_message(classification))
+                        sign_in = asyncio.create_task(
+                            _reauthenticate_during_launch(context, wallet)
+                        )
+                        context.launch_sign_in_task = sign_in
+                    continue
+                logging.warn(private_action_retry_message(classification))
+                retry_after_seconds = answer.result.retry_after_seconds
+            else:
+                logging.warn(f"OpenSea returned another stage; retrying for {selected_name}.")
+            next_request_ns = max(
+                next_request_ns,
+                next_private_action_request_ns(
+                    answer.requested_at_ns,
+                    utc_now_ns(),
+                    starts_at_ns,
+                    retry_interval_ms,
+                    retry_after_seconds,
+                ),
+            )
+        # An older request that hangs must not delay the next one, and it can still win.
+        if sign_in is None and requests[-1].done():
+            if len(requests) < attempt_limit:
+                send_times_ns = [next_request_ns]
+            elif all(request.done() for request in requests):
+                raise last_error
+
+
+async def _request_mint_data(
+    context: MintExecutionContext, wallet: str, send_at_ns: int
+) -> MintDataAnswer:
+    await wait_until_utc_ns(send_at_ns)
+    ensure_mint_not_expired(context.phase.ends_at)
+    requested_at_ns = utc_now_ns()
+    try:
+        action = await context.client.mint_transaction_action(
+            context.metadata, wallet, context.quantity
+        )
+    except ProtocolError as error:
+        return MintDataAnswer(requested_at_ns, error)
+    return MintDataAnswer(requested_at_ns, action)
+
+
+def _is_selected_stage_action(
+    context: MintExecutionContext, action: MintTransactionAction, is_stage_switch_complete: bool
+) -> bool:
+    try:
+        return mint_action_stage_index(action) == context.selected_stage.stage_index
+    except MintError:
+        # The previous stage may use mint data that this tool cannot read.
+        if is_stage_switch_complete:
+            raise
+        return False
 
 
 async def _reauthenticate_during_launch(context: MintExecutionContext, wallet: str) -> bool:

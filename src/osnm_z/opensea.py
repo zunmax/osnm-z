@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import math
-import time
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
@@ -46,6 +45,7 @@ from .opensea_protocol import (
     validate_authentication_response,
     validate_slug,
 )
+from .scheduling import NANOSECONDS_PER_SECOND, utc_now_ns
 from .signing import WalletSigner, WalletSignerError
 
 CONNECTED_ACCOUNT_HINT_COOKIE = "connected-account-server-hint"
@@ -192,6 +192,7 @@ class WalletOpenSeaClient:
         "_graphql_url",
         "_retry_interval_ms",
         "_site_url",
+        "fastest_round_trip_ns",
     )
 
     def __init__(self, config: OpenSeaConfig) -> None:
@@ -219,6 +220,7 @@ class WalletOpenSeaClient:
         self._authenticated_wallet: str | None = None
         self._authentication_lock = asyncio.Lock()
         self._clock_lead_range = (-math.inf, math.inf)
+        self.fastest_round_trip_ns = 0
 
     async def __aenter__(self) -> WalletOpenSeaClient:
         return self
@@ -311,7 +313,11 @@ class WalletOpenSeaClient:
         self._set_connected_account_hint(wallet)
         collection_url = self._collection_url(slug)
         nonce = await self._request_nonce(collection_url)
-        issued_at = datetime.now(UTC).isoformat(timespec="microseconds").replace("+00:00", "Z")
+        issued_at = (
+            datetime.fromtimestamp(utc_now_ns() / NANOSECONDS_PER_SECOND, UTC)
+            .isoformat(timespec="microseconds")
+            .replace("+00:00", "Z")
+        )
         address = to_checksum_address(wallet)
         domain = urlsplit(self._site_url).hostname
         if domain is None:
@@ -528,11 +534,17 @@ class WalletOpenSeaClient:
                 content=None if body is None else encode_json(body),
                 timeout=self._client.timeout if request_timeout is None else request_timeout,
             )
-            sent_at = time.time()
+            sent_at_ns = utc_now_ns()
             response = await self._client.send(request, stream=True)
         except httpx.HTTPError as error:
             raise ProtocolError(ErrorKind.TRANSPORT) from error
-        self._observe_server_clock(response, sent_at)
+        received_at_ns = utc_now_ns()
+        if url == self._graphql_url:
+            round_trip_ns = received_at_ns - sent_at_ns
+            self.fastest_round_trip_ns = min(
+                self.fastest_round_trip_ns or round_trip_ns, round_trip_ns
+            )
+        self._observe_server_clock(response, sent_at_ns, received_at_ns)
         return response
 
     async def _retry_request[T](
@@ -551,20 +563,23 @@ class WalletOpenSeaClient:
                 )
         raise AssertionError("bounded OpenSea retry loop did not return")
 
-    def _observe_server_clock(self, response: httpx.Response, sent_at: float) -> None:
+    def _observe_server_clock(
+        self, response: httpx.Response, sent_at_ns: int, received_at_ns: int
+    ) -> None:
         """Narrow the clock difference using a Date header, which drops fractions of a second."""
         try:
             server_time = parsedate_to_datetime(response.headers["date"]).timestamp()
         except (KeyError, ValueError):
             return
-        lowest, highest = sent_at - server_time - 1, time.time() - server_time
+        lowest = sent_at_ns / NANOSECONDS_PER_SECOND - server_time - 1
+        highest = received_at_ns / NANOSECONDS_PER_SECOND - server_time
         previous_lowest, previous_highest = self._clock_lead_range
         if max(lowest, previous_lowest) <= min(highest, previous_highest):
             lowest, highest = max(lowest, previous_lowest), min(highest, previous_highest)
         self._clock_lead_range = (lowest, highest)
 
     def minimum_clock_error_seconds(self) -> float:
-        """Return the proven local clock error: positive when fast, negative when slow."""
+        """Return the proven launch clock error: positive when fast, negative when slow."""
         lowest, highest = self._clock_lead_range
         return max(lowest, 0.0) + min(highest, 0.0)
 

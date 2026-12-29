@@ -1,4 +1,4 @@
-"""Chain-neutral system-UTC launch windows and waits."""
+"""Chain-neutral UTC launch windows and waits."""
 
 from __future__ import annotations
 
@@ -19,7 +19,7 @@ from .scheduling import (
     NANOSECONDS_PER_MILLISECOND,
     NANOSECONDS_PER_SECOND,
     LaunchClock,
-    SystemUtcClock,
+    utc_now_ns,
 )
 
 PRIVATE_PREPARATION_LEAD_SECONDS = 60
@@ -29,6 +29,8 @@ PRIVATE_CONNECTION_PREPARATION_TIMEOUT_SECONDS = 3.0
 PRIVATE_CALLDATA_LEAD_MS = 1_000
 # OpenSea allows five mint-data requests, then one more every four seconds.
 PRIVATE_PREOPEN_RETRY_INTERVAL_MS = 500
+# OpenSea can already accept a request that reaches it this long before the stage starts.
+PRIVATE_OPENING_MARGIN_MS = 75
 # OpenSea can keep answering for the previous stage shortly after the next one starts.
 PRIVATE_STAGE_SWITCH_GRACE_SECONDS = 5
 PRIVATE_RETRY_AFTER_MARGIN_SECONDS = 0.03
@@ -46,11 +48,8 @@ class NonceRefreshWindow:
     cutoff_utc_ns: int
 
 
-def is_future_phase(
-    starts_at_seconds: int,
-    system_clock: SystemUtcClock,
-) -> bool:
-    return starts_at_seconds * NANOSECONDS_PER_SECOND > system_clock.now_ns()
+def is_future_phase(starts_at_seconds: int) -> bool:
+    return starts_at_seconds * NANOSECONDS_PER_SECOND > utc_now_ns()
 
 
 def deadline_before(target_ns: int, lead_ns: int) -> int:
@@ -67,6 +66,20 @@ def preparation_deadline(
         launch_utc_ns,
         NONCE_CUTOFF_LEAD_SECONDS * NANOSECONDS_PER_SECOND,
     )
+
+
+def opening_request_times_ns(starts_at_ns: int, now_ns: int, round_trip_ns: int) -> list[int]:
+    """Return when to send overlapping mint-data requests; missed times become one request now.
+
+    The later three reach OpenSea around the opening, where it may accept or refuse each one.
+    """
+    calldata_lead_ns = PRIVATE_CALLDATA_LEAD_MS * NANOSECONDS_PER_MILLISECOND
+    opening_lead_ns = min(
+        round_trip_ns // 2 + PRIVATE_OPENING_MARGIN_MS * NANOSECONDS_PER_MILLISECOND,
+        calldata_lead_ns // 2,
+    )
+    leads_ns = (calldata_lead_ns, opening_lead_ns, opening_lead_ns // 2, 0)
+    return sorted({max(now_ns, starts_at_ns - lead_ns) for lead_ns in leads_ns})
 
 
 def next_private_action_request_ns(
@@ -131,7 +144,7 @@ async def warm_submission_endpoint(
     if deadline_ns is not None:
         timeout_seconds = min(
             timeout_seconds,
-            max(0, (deadline_ns - SystemUtcClock().now_ns()) / NANOSECONDS_PER_SECOND),
+            max(0, (deadline_ns - utc_now_ns()) / NANOSECONDS_PER_SECOND),
         )
     await gateway.warm_submission_endpoint(chain, timeout_seconds=timeout_seconds)
 
@@ -144,7 +157,7 @@ async def rewarm_submission_endpoint(
     if deadline_ns is not None:
         timeout_seconds = min(
             timeout_seconds,
-            max(0, (deadline_ns - SystemUtcClock().now_ns()) / NANOSECONDS_PER_SECOND),
+            max(0, (deadline_ns - utc_now_ns()) / NANOSECONDS_PER_SECOND),
         )
     if timeout_seconds <= 0:
         return
@@ -166,10 +179,7 @@ async def wait_for_public_broadcast(
     return active_clock
 
 
-def ensure_mint_not_expired(launch_clock: LaunchClock | None, phase_ends_at: int | None) -> None:
+def ensure_mint_not_expired(phase_ends_at: int | None) -> None:
     """Stop setup, calldata requests, or submission once the selected phase ends."""
-    if (
-        phase_ends_at is not None
-        and (launch_clock or SystemUtcClock()).now_ns() >= phase_ends_at * NANOSECONDS_PER_SECOND
-    ):
+    if phase_ends_at is not None and utc_now_ns() >= phase_ends_at * NANOSECONDS_PER_SECOND:
         raise MintError("selected stage has ended")

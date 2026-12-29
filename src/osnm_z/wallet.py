@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import time
 from collections.abc import Awaitable, Callable
 
 from . import logging
@@ -13,7 +12,7 @@ from .domain import FundingRequirement
 from .errors import MintError
 from .fee import configured_fee_estimate, initial_transaction_fees
 from .rpc_protocol import ChainError, FeeEstimate, WalletSnapshot
-from .scheduling import NANOSECONDS_PER_SECOND
+from .scheduling import NANOSECONDS_PER_SECOND, utc_now_ns
 
 WALLET_RPC_RETRY_BASE_DELAY_SECONDS = 0.1
 WALLET_RPC_RETRY_MAX_DELAY_SECONDS = 0.5
@@ -80,7 +79,7 @@ async def _retry_wallet_read[T](
         remaining = (
             SINGLE_RPC_WARMUP_TIMEOUT_SECONDS[-1]
             if deadline_ns is None
-            else (deadline_ns - time.time_ns()) / NANOSECONDS_PER_SECOND
+            else (deadline_ns - utc_now_ns()) / NANOSECONDS_PER_SECOND
         )
         if remaining <= 0:
             break
@@ -99,7 +98,7 @@ async def _retry_wallet_read[T](
         except ChainError as error:
             last_error = error
         can_retry = (
-            time.time_ns() < deadline_ns
+            utc_now_ns() < deadline_ns
             if deadline_ns is not None
             else attempt < len(SINGLE_RPC_WARMUP_TIMEOUT_SECONDS)
         )
@@ -112,7 +111,7 @@ async def _retry_wallet_read[T](
             if deadline_ns is not None:
                 retry_delay = min(
                     retry_delay,
-                    max(0.0, (deadline_ns - time.time_ns()) / NANOSECONDS_PER_SECOND),
+                    max(0.0, (deadline_ns - utc_now_ns()) / NANOSECONDS_PER_SECOND),
                 )
             if retry_delay > 0:
                 await asyncio.sleep(retry_delay)

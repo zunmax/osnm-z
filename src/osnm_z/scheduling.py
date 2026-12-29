@@ -1,4 +1,4 @@
-"""System-UTC launch scheduling."""
+"""UTC launch scheduling."""
 
 from __future__ import annotations
 
@@ -12,17 +12,27 @@ from datetime import UTC, datetime
 NANOSECONDS_PER_MILLISECOND = 1_000_000
 NANOSECONDS_PER_SECOND = 1_000_000_000
 _FINAL_YIELD_WINDOW_NS = 20_000_000 if sys.platform == "win32" else 0
+_utc_minus_counter_ns: int | None = None
 
 
-@dataclass(frozen=True, slots=True)
-class SystemUtcClock:
-    """Read the production host's ordinary Unix UTC clock."""
+def set_utc_reference(utc_minus_counter_ns: int) -> None:
+    """Follow network UTC, given as its difference from `time.perf_counter_ns`."""
+    global _utc_minus_counter_ns
+    _utc_minus_counter_ns = utc_minus_counter_ns
 
-    def now_ns(self) -> int:
+
+def is_network_utc() -> bool:
+    return _utc_minus_counter_ns is not None
+
+
+def utc_now_ns() -> int:
+    """Return network UTC, or the system clock until network time has been read.
+
+    Network UTC advances with the performance counter, so changing the system clock cannot move it.
+    """
+    if _utc_minus_counter_ns is None:
         return time.time_ns()
-
-    def now_seconds(self) -> int:
-        return self.now_ns() // NANOSECONDS_PER_SECOND
+    return time.perf_counter_ns() + _utc_minus_counter_ns
 
 
 def validate_utc_timestamp_ns(utc_timestamp_ns: int) -> int:
@@ -39,7 +49,7 @@ def format_launch_delta_ms(target_ns: int, observed_ns: int) -> str:
 
 @dataclass(frozen=True, slots=True)
 class LaunchClock:
-    """A launch target expressed directly in system UTC."""
+    """A launch target expressed directly in UTC."""
 
     target_utc_ns: int
 
@@ -52,14 +62,14 @@ class LaunchClock:
         await wait_until_utc_ns(max(0, self.target_utc_ns - lead_ns))
 
     def now_ns(self) -> int:
-        return time.time_ns()
+        return utc_now_ns()
 
 
 async def wait_until_utc_ns(target_utc_ns: int) -> None:
-    """Wait for system UTC, rereading it each second so a clock correction cannot delay launch."""
+    """Wait for UTC, rereading it each second so a clock correction cannot delay launch."""
     validate_utc_timestamp_ns(target_utc_ns)
     while True:
-        remaining_ns = target_utc_ns - time.time_ns()
+        remaining_ns = target_utc_ns - utc_now_ns()
         if remaining_ns <= 0:
             return
         sleep_ns = max(0, remaining_ns - _FINAL_YIELD_WINDOW_NS)

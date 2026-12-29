@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import time
 from collections.abc import Awaitable, Callable, Sequence
 from enum import Enum
 
@@ -13,7 +12,7 @@ from .errors import MintError
 from .opensea_protocol import ErrorKind, ProtocolError
 from .phase_selection import current_unix_timestamp
 from .rpc_protocol import ChainError
-from .scheduling import NANOSECONDS_PER_SECOND
+from .scheduling import NANOSECONDS_PER_SECOND, utc_now_ns
 
 
 class PrivateActionRetryDisposition(Enum):
@@ -60,7 +59,7 @@ async def retry_committed_operation[T](
     while True:
         if phase_ends_at is not None and current_unix_timestamp() >= phase_ends_at:
             raise MintError(f"{label} could not complete before the selected stage ended")
-        if recovery_deadline_ns is not None and time.time_ns() >= recovery_deadline_ns:
+        if recovery_deadline_ns is not None and utc_now_ns() >= recovery_deadline_ns:
             if last_error is not None:
                 raise last_error
             raise MintError(f"{label} did not finish before the mint-data window")
@@ -68,9 +67,9 @@ async def retry_committed_operation[T](
         try:
             remaining_seconds: float | None = None
             if phase_ends_at is not None:
-                remaining_seconds = phase_ends_at - time.time_ns() / NANOSECONDS_PER_SECOND
+                remaining_seconds = phase_ends_at - utc_now_ns() / NANOSECONDS_PER_SECOND
             if recovery_deadline_ns is not None:
-                recovery_seconds = (recovery_deadline_ns - time.time_ns()) / NANOSECONDS_PER_SECOND
+                recovery_seconds = (recovery_deadline_ns - utc_now_ns()) / NANOSECONDS_PER_SECOND
                 remaining_seconds = (
                     recovery_seconds
                     if remaining_seconds is None
@@ -91,7 +90,7 @@ async def retry_committed_operation[T](
             last_error = error
             if recovery_deadline_ns is None and attempt >= attempt_limit:
                 raise
-            if recovery_deadline_ns is not None and time.time_ns() >= recovery_deadline_ns:
+            if recovery_deadline_ns is not None and utc_now_ns() >= recovery_deadline_ns:
                 raise
             detail = str(error) or (
                 "request timed out" if isinstance(error, TimeoutError) else "RPC request failed"
@@ -103,7 +102,7 @@ async def retry_committed_operation[T](
                     sleep_seconds,
                     max(
                         0,
-                        (recovery_deadline_ns - time.time_ns()) / NANOSECONDS_PER_SECOND,
+                        (recovery_deadline_ns - utc_now_ns()) / NANOSECONDS_PER_SECOND,
                     ),
                 )
             await asyncio.sleep(sleep_seconds)
@@ -135,6 +134,9 @@ def classify_private_action_retry(
         ErrorKind.MINT_WALLET_INELIGIBLE,
         ErrorKind.MINT_LIMIT_EXCEEDED,
         ErrorKind.MINT_ACTION_REJECTED,
+        ErrorKind.ACCOUNT_CANNOT_TRADE,
+        ErrorKind.DROP_NOT_FOUND,
+        ErrorKind.INVALID_PROTOCOL_VALUE,
     }:
         return PrivateActionRetryDisposition.PREOPEN
     return PrivateActionRetryDisposition.TERMINAL

@@ -70,6 +70,8 @@ select = ["E", "F", "I", "UP", "B", "ASYNC", "S", "RUF", "ERA"]
 ignore = ["S101"]
 
 [tool.vulture]
+# asyncio calls these datagram protocol methods by name.
+ignore_names = ["connection_made", "datagram_received", "error_received"]
 min_confidence = 60
 paths = ["src"]
 sort_by_size = true

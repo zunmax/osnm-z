@@ -358,12 +358,16 @@ their waits before it reaches zero. Redirected logs record the remaining time on
 per wait instead of printing repeated countdown updates.
 
 For a scheduled allowlist phase, the tool makes its last RPC connection check 2 seconds
-before opening and first asks OpenSea for mint data 1 second before opening. It asks again
-500 ms after each refusal, once exactly at opening, and then every
-`OPENSEA_RETRY_INTERVAL_MS`. OpenSea allows five of these requests, then one more every
-four seconds; when it asks the tool to wait, the tool waits exactly that long. For five
-seconds after opening, "not eligible" answers are also retried, because OpenSea can
-still be answering for the previous phase.
+before opening. It then sends four overlapping requests for mint data: 1 second before
+opening, twice just before opening, and exactly at opening. The two middle times depend on
+the measured delay to OpenSea; with a 350 ms round trip they are 250 ms and 125 ms before
+opening. The first valid answer for your phase is used, and only one transaction is signed.
+If all four are refused, the tool asks again every `OPENSEA_RETRY_INTERVAL_MS`.
+
+OpenSea allows five of these requests, then one more every four seconds; when it asks the
+tool to wait, the next request waits exactly that long. For five seconds after opening,
+"not eligible" answers are also retried, because OpenSea can still be answering for the
+previous phase.
 
 The tool shows the mint price during preparation. It sends nothing if the final price
 is higher than the price OpenSea showed. This check makes no network request. If OpenSea
@@ -372,10 +376,15 @@ supplies no price, the tool warns you and cannot make this check.
 If the RPC does not confirm the send, the tool sends the same signed transaction up to
 four more times. All copies have one hash and one nonce, so it can mint only once.
 
-Keep your system clock synchronized and avoid other transactions from the same
-wallet while minting. The tool warns you when OpenSea's clock shows that yours is wrong.
-If the result is uncertain or unconfirmed, check the printed transaction hash before
-running the tool again, because a new run signs a new transaction.
+The tool reads the time from four public time servers (Cloudflare, Google, Apple, and
+Microsoft) over UDP port 123 and uses it when most of them agree. A wrong computer clock, or
+a clock change during the countdown, therefore does not move the mint. If these servers
+cannot be reached, the tool warns you, follows your computer's clock, and sends the early
+mint-data requests one at a time. It also warns you when OpenSea's clock disagrees.
+
+Avoid other transactions from the same wallet while minting. If the result is uncertain
+or unconfirmed, check the printed transaction hash before running the tool again, because a
+new run signs a new transaction.
 
 Show command help:
 
@@ -412,6 +421,14 @@ The tool reads its settings from `.env`. Unknown and duplicate keys are rejected
 Automatic fees apply a 1.25× multiplier for an active phase and 2.5× for a scheduled
 phase. Remove or comment out both manual fee settings when automatic fees are
 enabled. For manual fees, set `FEE_AUTOMATIC=false` and supply both fee values.
+
+With `PUBLIC_MINT_BROADCAST_OFFSET_MS=0`, a public mint leaves your computer exactly at
+opening and reaches the chain a little later. Base makes a block every 200 ms, and the
+first valid block collects transactions that arrive about 400 to 200 ms before opening. To
+aim for it, set the offset to about 300 ms plus half of your RPC's response time; for
+example, 500 for a 400 ms response. A transaction that arrives earlier than that window
+reverts and costs gas, so use this only on Base and return the setting to `0` for other
+chains.
 
 <h3 align="center">OpenSea request settings</h3>
 

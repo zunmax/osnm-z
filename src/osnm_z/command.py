@@ -7,6 +7,7 @@ from pathlib import Path
 
 from . import logging, terminal
 from .chain import ChainGateway
+from .concurrency import gather_fail_fast
 from .config import AppConfig, LoadedConfig
 from .errors import MintError
 from .execution import MintExecutionContext, execute_mint_phase
@@ -15,11 +16,13 @@ from .launch_timing import (
     ensure_mint_not_expired,
     is_future_phase,
 )
+from .network_time import synchronize_utc
 from .opensea import WalletOpenSeaClient
 from .opensea_protocol import EligibilitySnapshot, ProtocolError, parse_collection_locator
 from .outcomes import ExecutionState
 from .phase_selection import (
     build_phase_options,
+    current_unix_timestamp,
     public_only_eligibility,
     stage_name,
     stage_window,
@@ -31,7 +34,6 @@ from .phase_selection import (
 from .public_mint import (
     discover_seadrop_address,
 )
-from .scheduling import SystemUtcClock
 from .signing import WalletSigner
 
 CLOCK_WARNING_THRESHOLD_SECONDS = 0.2
@@ -90,9 +92,9 @@ async def run_mint(config: AppConfig, signer: WalletSigner) -> None:
             )
         )
         client = await stack.enter_async_context(WalletOpenSeaClient(config.opensea))
-        chain = await logging.animate(
-            "Preparing RPC endpoint",
-            gateway.prepare_chain(config.rpc_url),
+        chain, _ = await logging.animate(
+            "Preparing RPC endpoint and internet time",
+            gather_fail_fast(gateway.prepare_chain(config.rpc_url), synchronize_utc()),
         )
         logging.success(f"Connected to RPC chain {chain.chain_id}.")
         metadata = await logging.animate(
@@ -134,11 +136,10 @@ async def run_mint(config: AppConfig, signer: WalletSigner) -> None:
         if abs(clock_error) >= CLOCK_WARNING_THRESHOLD_SECONDS:
             direction = "fast" if clock_error > 0 else "slow"
             logging.warn(
-                f"This computer's clock is at least {abs(clock_error):.1f} seconds {direction}. "
-                "Synchronize it, or the mint will be sent at the wrong time."
+                f"The mint clock is at least {abs(clock_error):.1f} seconds {direction} compared "
+                "with OpenSea. Synchronize this computer's clock and run the command again."
             )
-        system_clock = SystemUtcClock()
-        options = build_phase_options(metadata, eligibility, system_clock.now_seconds())
+        options = build_phase_options(metadata, eligibility, current_unix_timestamp())
         logging.section("Phase selection")
         warn_exhausted_stages(options)
         selected = terminal.select_phase(options)
@@ -147,7 +148,7 @@ async def run_mint(config: AppConfig, signer: WalletSigner) -> None:
         validate_mint_limits(metadata, stage, eligibility, quantity)
         phase = stage_window(stage)
         if stage.stage_type != "PUBLIC_SALE":
-            ensure_mint_not_expired(None, phase.ends_at)
+            ensure_mint_not_expired(phase.ends_at)
         selected_stage_name = stage_name(stage)
         logging.section("Mint preparation")
         logging.info(f"Selected {selected_stage_name}; quantity: {quantity}.")
@@ -173,11 +174,10 @@ async def run_mint(config: AppConfig, signer: WalletSigner) -> None:
                 eligibility=eligibility,
                 selected_stage=stage,
                 phase=phase,
-                is_scheduled=is_future_phase(phase.starts_at, system_clock),
+                is_scheduled=is_future_phase(phase.starts_at),
                 quantity=quantity,
                 gas_limit=config.gas_limit,
                 public_mint_target=public_mint_target,
-                system_clock=system_clock,
             )
         )
         if outcome.state is not ExecutionState.COMPLETED:

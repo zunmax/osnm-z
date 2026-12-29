@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import time
 from dataclasses import dataclass
 
 from eth_abi import encode  # type: ignore[attr-defined]
@@ -22,7 +21,7 @@ from .opensea_protocol import (
     StageMetadata,
 )
 from .rpc_protocol import BatchReadError, ChainError
-from .scheduling import NANOSECONDS_PER_SECOND
+from .scheduling import NANOSECONDS_PER_SECOND, utc_now_ns
 from .seadrop import ERC721_PUBLIC_MINT_SELECTOR, OPENSEA_SEADROP_ADDRESS
 
 GET_PUBLIC_DROP_SELECTOR = bytes.fromhex("bc6a629c")
@@ -271,7 +270,7 @@ async def _resolve_public_mint_data(
         config, encoded_recipients, additional = await _read_public_drop_configuration(
             gateway, chain, target, nft_argument, additional_calls
         )
-    current_utc_ns = time.time_ns() if now_ns is None else now_ns
+    current_utc_ns = utc_now_ns() if now_ns is None else now_ns
     if current_utc_ns < 0:
         raise PublicMintError("current UTC time is invalid")
     if config.end_time * NANOSECONDS_PER_SECOND <= current_utc_ns:
@@ -330,7 +329,7 @@ async def _has_canonical_public_drop(
             )
     except (ChainError, PublicMintError, TimeoutError):
         return False
-    return config.end_time * NANOSECONDS_PER_SECOND > time.time_ns()
+    return config.end_time * NANOSECONDS_PER_SECOND > utc_now_ns()
 
 
 async def _discover_seadrop_address_once(

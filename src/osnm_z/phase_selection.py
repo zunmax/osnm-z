@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import time
 from collections.abc import Sequence
 from dataclasses import dataclass
 from enum import Enum
@@ -17,7 +16,7 @@ from .opensea_protocol import (
     StageEligibility,
     StageMetadata,
 )
-from .scheduling import NANOSECONDS_PER_SECOND, parse_rfc3339_ns
+from .scheduling import NANOSECONDS_PER_SECOND, parse_rfc3339_ns, utc_now_ns
 from .terminal import PhaseOption
 
 STAGE_NAME_MAX_LENGTH = 100
@@ -59,7 +58,7 @@ def stage_start_nanoseconds(stage: StageMetadata) -> int:
 
 
 def current_unix_timestamp() -> int:
-    timestamp = int(time.time())
+    timestamp = utc_now_ns() // NANOSECONDS_PER_SECOND
     if timestamp < 0:
         raise MintError("selected stage has an invalid or incompatible time window")
     return timestamp

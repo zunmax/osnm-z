@@ -33,6 +33,7 @@ from .scheduling import (
     NANOSECONDS_PER_MILLISECOND,
     LaunchClock,
     format_launch_delta_ms,
+    utc_now_ns,
 )
 from .signing import WalletSigner
 from .transaction import (
@@ -107,7 +108,7 @@ async def submit_prepared_mint(
             countdown_utc_ns=context.public_broadcast_plan.starts_at_ns,
         )
         context = replace(context, launch_clock=launch_clock)
-    ensure_mint_not_expired(context.launch_clock, context.phase_ends_at)
+    ensure_mint_not_expired(context.phase_ends_at)
     submission = await broadcast_signed_transaction(context, prepared.signed, prepared.nonce)
     transaction_hash = submission.transaction_hash
     if submission.disposition is SubmissionDisposition.ACKNOWLEDGED:
@@ -163,7 +164,7 @@ async def broadcast_signed_transaction(
     local_hash = signed_transaction.hash_hex
     public_plan = context.public_broadcast_plan
     submission_started_monotonic_ns = time.perf_counter_ns()
-    submission_started_ns = time.time_ns()
+    submission_started_ns = utc_now_ns()
     try:
         try:
             transaction_hash = await context.gateway.send_raw_transaction(

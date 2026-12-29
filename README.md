@@ -357,9 +357,25 @@ countdown to the selected phase's start. Preparation and early requests can fini
 their waits before it reaches zero. Redirected logs record the remaining time once
 per wait instead of printing repeated countdown updates.
 
+For a scheduled allowlist phase, the tool makes its last RPC connection check 2 seconds
+before opening and first asks OpenSea for mint data 1 second before opening. It asks again
+500 ms after each refusal, once exactly at opening, and then every
+`OPENSEA_RETRY_INTERVAL_MS`. OpenSea allows five of these requests, then one more every
+four seconds; when it asks the tool to wait, the tool waits exactly that long. For five
+seconds after opening, "not eligible" answers are also retried, because OpenSea can
+still be answering for the previous phase.
+
+The tool shows the mint price during preparation. It sends nothing if the final price
+is higher than the price OpenSea showed. This check makes no network request. If OpenSea
+supplies no price, the tool warns you and cannot make this check.
+
+If the RPC does not confirm the send, the tool sends the same signed transaction up to
+four more times. All copies have one hash and one nonce, so it can mint only once.
+
 Keep your system clock synchronized and avoid other transactions from the same
-wallet while minting. If the result is uncertain or unconfirmed, check the printed
-transaction hash before trying again; the tool does not automatically resend it.
+wallet while minting. The tool warns you when OpenSea's clock shows that yours is wrong.
+If the result is uncertain or unconfirmed, check the printed transaction hash before
+running the tool again, because a new run signs a new transaction.
 
 Show command help:
 
@@ -411,4 +427,4 @@ enabled. For manual fees, set `FEE_AUTOMATIC=false` and supply both fee values.
 `OPENSEA_ATTEMPTS` and `OPENSEA_RETRY_INTERVAL_MS` also govern RPC wallet preparation
 and public settings recovery. Scheduled recovery uses its time window instead of
 the attempt limit. Final wallet refresh and endpoint warm-up have separate retry
-policies; these settings never cause a transaction to be resent.
+policies; these settings do not control how a transaction is sent.

@@ -21,6 +21,7 @@ from .rpc_protocol import (
     RateLimitError,
     ReceiptPollingPolicy,
     RpcResponseError,
+    SubmissionDisposition,
     SubmissionInputs,
     TransactionReceipt,
     TransactionSubmissionError,
@@ -47,12 +48,24 @@ WALLET_SNAPSHOT_MAX_ATTEMPTS = 2
 SUBMISSION_RPC_REWARM_TIMEOUT_SECONDS = 1.0
 SINGLE_RPC_WARMUP_TIMEOUT_SECONDS = (3.0, 4.0, 5.0, 6.0, 7.0)
 ENDPOINT_PREPARATION_TOTAL_TIMEOUT_SECONDS = 10.0
+SUBMISSION_ATTEMPT_TIMEOUT_SECONDS = 3.0
+SUBMISSION_RETRY_DELAYS_SECONDS = (0.05, 0.2, 0.5, 1.0)
 MULTICALL3_ADDRESS = to_checksum_address("0xcA11bde05977b3631167028862bE2a173976CA11")
 MULTICALL3_AGGREGATE3_SELECTOR = bytes.fromhex("82ad56cb")
 
 
 class _JsonRpcBatchUnsupported(ChainError):
     """A read endpoint did not return a usable JSON-RPC batch envelope."""
+
+
+class _RpcHttpStatusError(ChainError):
+    """The endpoint answered with an unsuccessful HTTP status other than 429."""
+
+    __slots__ = ("status",)
+
+    def __init__(self, status: int) -> None:
+        self.status = status
+        super().__init__(f"RPC endpoint returned HTTP status {status}")
 
 
 class _MulticallUnavailable(ChainError):
@@ -342,23 +355,44 @@ class ChainGateway:
         return SubmissionInputs(pending_nonce, estimate)
 
     async def send_raw_transaction(self, config: ChainConfig, signed: SignedTransaction) -> str:
-        """Send once, preserving the local hash when delivery is uncertain."""
+        """Send one signed transaction, repeating the same bytes until the RPC accepts them.
+
+        Every attempt has the same hash and nonce, so the chain can include it only once.
+        """
+        first_uncertain_error: ChainError | None = None
         try:
-            returned_hash = await self._request(
-                config.rpc_url,
-                "eth_sendRawTransaction",
-                [f"0x{signed.raw.hex()}"],
-            )
-            validate_returned_transaction_hash(returned_hash, signed)
+            for retry_delay in (*SUBMISSION_RETRY_DELAYS_SECONDS, None):
+                try:
+                    returned_hash = await self._request(
+                        config.rpc_url,
+                        "eth_sendRawTransaction",
+                        [f"0x{signed.raw.hex()}"],
+                        timeout_seconds=min(
+                            self._request_timeout_seconds, SUBMISSION_ATTEMPT_TIMEOUT_SECONDS
+                        ),
+                    )
+                    validate_returned_transaction_hash(returned_hash, signed)
+                    return signed.hash_hex
+                except ChainError as error:
+                    if is_already_known(error):
+                        return signed.hash_hex
+                    disposition = failed_submission_disposition(error)
+                    if disposition is SubmissionDisposition.REJECTED:
+                        # An earlier uncertain attempt may already have delivered the transaction.
+                        if first_uncertain_error is None:
+                            raise TransactionSubmissionError(str(error), disposition) from error
+                        break
+                    first_uncertain_error = first_uncertain_error or error
+                if retry_delay is not None:
+                    logging.warn("The RPC did not confirm the send; repeating it.")
+                    await asyncio.sleep(retry_delay)
         except asyncio.CancelledError:
             logging.warn(f"Submission interrupted; check {signed.hash_hex} before retrying.")
             raise
-        except ChainError as error:
-            if not is_already_known(error):
-                raise TransactionSubmissionError(
-                    str(error), failed_submission_disposition(error)
-                ) from error
-        return signed.hash_hex
+        assert first_uncertain_error is not None
+        raise TransactionSubmissionError(
+            str(first_uncertain_error), SubmissionDisposition.POSSIBLY_SUBMITTED
+        ) from first_uncertain_error
 
     async def transaction_receipts(
         self,
@@ -522,8 +556,10 @@ class ChainGateway:
                 calls,
                 timeout_seconds=timeout_seconds,
             )
-        except _JsonRpcBatchUnsupported:
-            self._rpc_batch_available[endpoint] = False
+        except (_JsonRpcBatchUnsupported, _RpcHttpStatusError) as error:
+            # A 5xx status can be a temporary outage rather than a refused batch.
+            if not isinstance(error, _RpcHttpStatusError) or error.status < 500:
+                self._rpc_batch_available[endpoint] = False
             return await self._individual_results(
                 endpoint,
                 calls,
@@ -641,7 +677,7 @@ class ChainGateway:
                     if response.status_code == 429:
                         raise RateLimitError("RPC endpoint rate limited the request")
                     if not response.is_success:
-                        raise invalid_rpc_response()
+                        raise _RpcHttpStatusError(response.status_code)
                     content_length = response.headers.get("content-length")
                     if content_length is not None and int(content_length) > RPC_RESPONSE_LIMIT:
                         raise invalid_rpc_response()
@@ -654,14 +690,14 @@ class ChainGateway:
                         return orjson.loads(body)
                     except orjson.JSONDecodeError as error:
                         raise invalid_rpc_response() from error
-                except (ValueError, httpx.HTTPError) as error:
+                except ValueError as error:
                     raise invalid_rpc_response() from error
                 finally:
                     await response.aclose()
         except TimeoutError as error:
             raise ChainError("RPC endpoint request exceeded its total timeout") from error
-        except httpx.HTTPError as error:
-            raise invalid_rpc_response() from error
+        except (httpx.HTTPError, OSError) as error:
+            raise ChainError("connection to the RPC endpoint failed") from error
 
 
 def _is_submission_payload(payload: object) -> bool:

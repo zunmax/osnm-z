@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import math
+import time
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
+from email.utils import parsedate_to_datetime
 from typing import Any
 from urllib.parse import urljoin, urlsplit
 
@@ -49,6 +52,7 @@ CONNECTED_ACCOUNT_HINT_COOKIE = "connected-account-server-hint"
 NONCE_RESPONSE_LIMIT = 4 * 1024
 AUTH_RESPONSE_LIMIT = 64 * 1024
 GRAPHQL_RESPONSE_LIMIT = 2 * 1024 * 1024
+RETRY_AFTER_LIMIT_SECONDS = 10.0
 COLLECTION_QUERY = """
 query MintCollectionMetadata($slug: String!) {
   collectionBySlug(slug: $slug) {
@@ -183,6 +187,7 @@ class WalletOpenSeaClient:
         "_authenticated_wallet",
         "_authentication_lock",
         "_client",
+        "_clock_lead_range",
         "_eligibility_timeout",
         "_graphql_url",
         "_retry_interval_ms",
@@ -213,6 +218,7 @@ class WalletOpenSeaClient:
         self._retry_interval_ms = config.retry_interval_ms
         self._authenticated_wallet: str | None = None
         self._authentication_lock = asyncio.Lock()
+        self._clock_lead_range = (-math.inf, math.inf)
 
     async def __aenter__(self) -> WalletOpenSeaClient:
         return self
@@ -484,7 +490,11 @@ class WalletOpenSeaClient:
             },
             request_timeout=request_timeout,
         )
-        return graphql_data(await self._read_graphql_envelope(response))
+        try:
+            return graphql_data(await self._read_graphql_envelope(response))
+        except ProtocolError as error:
+            error.retry_after_seconds = _retry_after_seconds(response)
+            raise
 
     async def _read_graphql_envelope(self, response: httpx.Response) -> dict[str, Any]:
         try:
@@ -518,9 +528,12 @@ class WalletOpenSeaClient:
                 content=None if body is None else orjson.dumps(body),
                 timeout=self._client.timeout if request_timeout is None else request_timeout,
             )
-            return await self._client.send(request, stream=True)
+            sent_at = time.time()
+            response = await self._client.send(request, stream=True)
         except httpx.HTTPError as error:
             raise ProtocolError(ErrorKind.TRANSPORT) from error
+        self._observe_server_clock(response, sent_at)
+        return response
 
     async def _retry_request[T](
         self, operation_name: str, operation: Callable[[], Awaitable[T]]
@@ -533,8 +546,27 @@ class WalletOpenSeaClient:
                 if not is_retryable_request_error(error) or attempt == attempt_limit:
                     raise
                 logging.warn(f"OpenSea {operation_name} attempt {attempt} failed: {error}")
-                await asyncio.sleep(self._retry_interval_ms / 1000)
+                await asyncio.sleep(
+                    max(self._retry_interval_ms / 1000, error.retry_after_seconds or 0.0)
+                )
         raise AssertionError("bounded OpenSea retry loop did not return")
+
+    def _observe_server_clock(self, response: httpx.Response, sent_at: float) -> None:
+        """Narrow the clock difference using a Date header, which drops fractions of a second."""
+        try:
+            server_time = parsedate_to_datetime(response.headers["date"]).timestamp()
+        except (KeyError, ValueError):
+            return
+        lowest, highest = sent_at - server_time - 1, time.time() - server_time
+        previous_lowest, previous_highest = self._clock_lead_range
+        if max(lowest, previous_lowest) <= min(highest, previous_highest):
+            lowest, highest = max(lowest, previous_lowest), min(highest, previous_highest)
+        self._clock_lead_range = (lowest, highest)
+
+    def minimum_clock_error_seconds(self) -> float:
+        """Return the proven local clock error: positive when fast, negative when slow."""
+        lowest, highest = self._clock_lead_range
+        return max(lowest, 0.0) + min(highest, 0.0)
 
     def _collection_url(self, slug: str) -> str:
         validate_slug(slug)
@@ -579,6 +611,14 @@ async def _read_limited_body(response: httpx.Response, limit: int) -> bytes:
     except httpx.HTTPError as error:
         raise _BodyReadError from error
     return bytes(body)
+
+
+def _retry_after_seconds(response: httpx.Response) -> float | None:
+    try:
+        seconds = float(response.headers["retry-after"])
+    except (KeyError, ValueError):
+        return None
+    return min(seconds, RETRY_AFTER_LIMIT_SECONDS) if seconds >= 0 else None
 
 
 def _validate_http_response(response: httpx.Response) -> None:

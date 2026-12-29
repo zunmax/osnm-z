@@ -191,7 +191,7 @@ async def broadcast_signed_transaction(
     except TransactionSubmissionError as error:
         if error.disposition is SubmissionDisposition.REJECTED:
             raise
-        logging.warn(f"Submission uncertain; not resent: {local_hash}: {error}")
+        logging.warn(f"RPC did not confirm the send; checking {local_hash}: {error}")
         return RawTransactionSubmission(local_hash, error.disposition)
     if public_plan is not None:
         transport_ms = (

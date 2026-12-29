@@ -6,6 +6,8 @@ import asyncio
 import time
 from dataclasses import dataclass, field, replace
 
+from eth_utils.currency import from_wei
+
 from . import logging
 from .action_retry import (
     PrivateActionRetryDisposition,
@@ -23,11 +25,14 @@ from .launch_timing import (
     PRIVATE_CALLDATA_LEAD_MS,
     PRIVATE_CONNECTION_PREPARATION_LEAD_SECONDS,
     PRIVATE_CONNECTION_PREPARATION_TIMEOUT_SECONDS,
+    PRIVATE_LAUNCH_REAUTHENTICATION_TIMEOUT_SECONDS,
     PRIVATE_PREPARATION_LEAD_SECONDS,
     PRIVATE_REAUTHENTICATION_LEAD_SECONDS,
+    PRIVATE_STAGE_SWITCH_GRACE_SECONDS,
     deadline_before,
     ensure_mint_not_expired,
     funding_check_deadline,
+    next_private_action_request_ns,
     nonce_refresh_window,
     preparation_deadline,
     rewarm_submission_endpoint,
@@ -63,8 +68,9 @@ from .scheduling import (
     LaunchClock,
     SystemUtcClock,
     validate_utc_timestamp_ns,
+    wait_until_utc_ns,
 )
-from .seadrop import mint_action_stage_index
+from .seadrop import mint_action_stage_index, validate_private_mint_action
 from .signing import WalletSigner
 from .submission import (
     SubmissionContext,
@@ -104,6 +110,7 @@ class PrivateMintLaunchSnapshot:
     inputs: SubmissionInputs
     balance: int
     expected_mint_value: int
+    maximum_mint_value: int | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -209,6 +216,11 @@ async def _run_mint_launch(context: MintExecutionContext) -> TransactionExecutio
     scheduled_launch = public_broadcast_plan is not None if is_public else context.is_scheduled
     preparation = "public mint" if is_public else "wallet and RPC"
     logging.success(f"Initial {preparation} preparation complete for {selected_stage_name}.")
+    shown_mint_value = action.value if is_public else snapshot.maximum_mint_value
+    if shown_mint_value is None:
+        logging.warn("OpenSea did not supply a mint price, so the price cannot be checked.")
+    else:
+        logging.info(f"Mint price before gas: {from_wei(shown_mint_value, 'ether'):f} native coin.")
     submission_context = SubmissionContext(
         config=context.config,
         chain=context.chain,
@@ -243,7 +255,8 @@ async def _run_mint_launch(context: MintExecutionContext) -> TransactionExecutio
     nonce_refresh_utc_ns = nonce_window.refresh_utc_ns
     nonce_cutoff_ns = nonce_window.cutoff_utc_ns
     funding_check_utc_ns = funding_check_deadline(launch_utc_ns, broadcast_utc_ns)
-    has_refresh_window = scheduled_launch and launch_clock.now_ns() < nonce_cutoff_ns
+    # Data prepared after the refresh time is already fresh; refreshing it could overrun the launch.
+    has_refresh_window = scheduled_launch and launch_clock.now_ns() < nonce_refresh_utc_ns
     if has_refresh_window:
         await logging.animate(
             "Waiting for the scheduled funding check",
@@ -314,6 +327,9 @@ async def _run_mint_launch(context: MintExecutionContext) -> TransactionExecutio
         if refreshed_public_data is not None:
             refreshed_public_context, refreshed_stats = refreshed_public_data
             _validate_public_t10_window(public_context_result, refreshed_public_context)
+            submission_context = replace(
+                submission_context, phase_ends_at=refreshed_public_context.config.end_time
+            )
             action = build_public_mint_action(
                 context.metadata,
                 context.selected_stage,
@@ -343,6 +359,19 @@ async def _run_mint_launch(context: MintExecutionContext) -> TransactionExecutio
             scheduled=True,
         )
         logging.success("Final wallet checks complete.")
+    if scheduled_launch:
+        await logging.animate(
+            "Waiting for the final RPC connection check",
+            launch_clock.wait_until_lead_ns(max(0, launch_utc_ns - nonce_cutoff_ns)),
+            countdown_utc_ns=launch_utc_ns,
+        )
+        await rewarm_submission_endpoint(
+            context.gateway,
+            context.chain,
+            deadline_ns=deadline_before(
+                broadcast_utc_ns, PRIVATE_CALLDATA_LEAD_MS * NANOSECONDS_PER_MILLISECOND
+            ),
+        )
     submission_context = replace(submission_context, launch_clock=launch_clock)
     logging.section("Mint execution")
     if is_public:
@@ -369,10 +398,17 @@ async def _run_mint_launch(context: MintExecutionContext) -> TransactionExecutio
                     authentication_task.cancel()
             elif not authentication_task.cancelled() and authentication_task.exception() is None:
                 context.authentication_task = None
-            # Join background preparation cleanup on exit, not before the T-2 request.
+            # Join background preparation cleanup on exit, not before the mint-data request.
             if context.authentication_task is not None:
                 logging.warn("Early sign-in unavailable; the mint request can reauthenticate.")
         action = await request_single_wallet_action_hot(context, wallet, launch_clock)
+        validate_private_mint_action(
+            action,
+            context.metadata.drop_address,
+            wallet,
+            context.quantity,
+            snapshot.maximum_mint_value,
+        )
         ensure_single_wallet_funding(
             context.config,
             context.gas_limit,
@@ -413,6 +449,7 @@ async def prepare_single_wallet_launch(
         wallet_snapshot.submission_inputs,
         wallet_snapshot.balance,
         expected_mint_value,
+        None if price_chain is None else expected_mint_value,
     )
 
 
@@ -480,11 +517,8 @@ def _validate_public_t10_window(
 ) -> None:
     if original.target.lower() != refreshed.target.lower():
         raise MintError("T-10 public mint target changed; nothing was broadcast")
-    if (
-        original.config.start_time != refreshed.config.start_time
-        or original.config.end_time != refreshed.config.end_time
-    ):
-        raise MintError("T-10 public mint window changed; nothing was broadcast")
+    if original.config.start_time != refreshed.config.start_time:
+        raise MintError("T-10 public mint start changed; nothing was broadcast")
 
 
 async def request_single_wallet_action_hot(
@@ -503,35 +537,36 @@ async def request_single_wallet_action_hot(
     )
     try:
         async with asyncio.timeout(remaining):
+            next_request_ns = 0
             for attempt in range(1, attempt_limit + 1):
-                if attempt > 1:
-                    await asyncio.sleep(context.config.opensea.retry_interval_ms / 1_000)
+                await wait_until_utc_ns(next_request_ns)
                 ensure_mint_not_expired(launch_clock, context.phase.ends_at)
-                stage_started_when_requested = now_ns() >= starts_at_ns
+                requested_at_ns = now_ns()
+                retry_after_seconds: float | None = None
                 try:
                     action = await context.client.mint_transaction_action(
                         context.metadata, wallet, context.quantity
                     )
                 except ProtocolError as error:
                     classification = classify_private_action_retry(
-                        error, stage_started_when_requested
+                        error,
+                        requested_at_ns
+                        >= starts_at_ns
+                        + PRIVATE_STAGE_SWITCH_GRACE_SECONDS * NANOSECONDS_PER_SECOND,
                     )
                     if (
                         classification is PrivateActionRetryDisposition.TERMINAL
                         or attempt == attempt_limit
                     ):
                         raise
-                    if classification is PrivateActionRetryDisposition.REAUTHENTICATE:
-                        try:
-                            await context.client.authenticate(
-                                context.signer,
-                                wallet,
-                                context.chain.chain_id,
-                                context.metadata.slug,
-                            )
-                        except ProtocolError:
-                            pass
+                    retry_after_seconds = error.retry_after_seconds
                     logging.warn(private_action_retry_message(classification))
+                    if (
+                        classification is PrivateActionRetryDisposition.REAUTHENTICATE
+                        and await _reauthenticate_during_launch(context, wallet)
+                    ):
+                        next_request_ns = 0
+                        continue
                 else:
                     ensure_mint_not_expired(launch_clock, context.phase.ends_at)
                     if mint_action_stage_index(action) == context.selected_stage.stage_index:
@@ -540,9 +575,30 @@ async def request_single_wallet_action_hot(
                     if attempt == attempt_limit:
                         raise MintError(f"OpenSea did not return mint data for {selected_name}")
                     logging.warn(f"OpenSea returned another stage; retrying for {selected_name}.")
+                next_request_ns = next_private_action_request_ns(
+                    requested_at_ns,
+                    now_ns(),
+                    starts_at_ns,
+                    context.config.opensea.retry_interval_ms,
+                    retry_after_seconds,
+                )
     except TimeoutError as error:
         raise MintError("selected stage ended while requesting OpenSea mint data") from error
     raise AssertionError("bounded mint-data retry loop did not return")
+
+
+async def _reauthenticate_during_launch(context: MintExecutionContext, wallet: str) -> bool:
+    try:
+        async with asyncio.timeout(PRIVATE_LAUNCH_REAUTHENTICATION_TIMEOUT_SECONDS):
+            await context.client.authenticate(
+                context.signer,
+                wallet,
+                context.chain.chain_id,
+                context.metadata.slug,
+            )
+    except (ProtocolError, TimeoutError):
+        return False
+    return True
 
 
 async def prepare_private_mint_connection(
@@ -573,14 +629,11 @@ async def reauthenticate_single_until_ready(
     wallet: str,
     launch_clock: LaunchClock,
 ) -> None:
-    """Refresh the private session from T-20 until the T-2 mint-data window."""
+    """Refresh the private session between T-20 and T-2, before mint data is requested."""
     await launch_clock.wait_until_lead_ns(
         PRIVATE_REAUTHENTICATION_LEAD_SECONDS * NANOSECONDS_PER_SECOND
     )
-    deadline_ns = deadline_before(
-        launch_clock.target_utc_ns,
-        PRIVATE_CALLDATA_LEAD_MS * NANOSECONDS_PER_MILLISECOND,
-    )
+    deadline_ns = preparation_deadline(launch_clock.target_utc_ns)
     last_error: ProtocolError | None = None
     while launch_clock.now_ns() < deadline_ns:
         remaining_seconds = (deadline_ns - launch_clock.now_ns()) / NANOSECONDS_PER_SECOND

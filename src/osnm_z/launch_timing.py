@@ -26,7 +26,13 @@ PRIVATE_PREPARATION_LEAD_SECONDS = 60
 PRIVATE_REAUTHENTICATION_LEAD_SECONDS = 20
 PRIVATE_CONNECTION_PREPARATION_LEAD_SECONDS = 10
 PRIVATE_CONNECTION_PREPARATION_TIMEOUT_SECONDS = 3.0
-PRIVATE_CALLDATA_LEAD_MS = 2_000
+PRIVATE_CALLDATA_LEAD_MS = 1_000
+# OpenSea allows five mint-data requests, then one more every four seconds.
+PRIVATE_PREOPEN_RETRY_INTERVAL_MS = 500
+# OpenSea can keep answering for the previous stage shortly after the next one starts.
+PRIVATE_STAGE_SWITCH_GRACE_SECONDS = 5
+PRIVATE_RETRY_AFTER_MARGIN_SECONDS = 0.03
+PRIVATE_LAUNCH_REAUTHENTICATION_TIMEOUT_SECONDS = 3.0
 NONCE_REFRESH_LEAD_SECONDS = 10
 NONCE_CUTOFF_LEAD_SECONDS = 2
 NONCE_RECOVERY_WINDOW_SECONDS = NONCE_REFRESH_LEAD_SECONDS - NONCE_CUTOFF_LEAD_SECONDS
@@ -56,11 +62,30 @@ def deadline_before(target_ns: int, lead_ns: int) -> int:
 def preparation_deadline(
     launch_utc_ns: int,
 ) -> int:
-    """Keep private preparation retries out of the T-2 calldata window."""
+    """Finish private preparation before the T-2 connection check."""
     return deadline_before(
         launch_utc_ns,
         NONCE_CUTOFF_LEAD_SECONDS * NANOSECONDS_PER_SECOND,
     )
+
+
+def next_private_action_request_ns(
+    requested_at_ns: int,
+    now_ns: int,
+    starts_at_ns: int,
+    retry_interval_ms: int,
+    retry_after_seconds: float | None,
+) -> int:
+    """Return when to request mint data again, including one request exactly at opening."""
+    if retry_after_seconds is not None:
+        wait_seconds = retry_after_seconds + PRIVATE_RETRY_AFTER_MARGIN_SECONDS
+        return requested_at_ns + int(wait_seconds * NANOSECONDS_PER_SECOND)
+    if now_ns < starts_at_ns:
+        interval_ms = max(retry_interval_ms, PRIVATE_PREOPEN_RETRY_INTERVAL_MS)
+        return min(starts_at_ns, now_ns + interval_ms * NANOSECONDS_PER_MILLISECOND)
+    if requested_at_ns < starts_at_ns:
+        return now_ns
+    return now_ns + retry_interval_ms * NANOSECONDS_PER_MILLISECOND
 
 
 def funding_check_deadline(launch_utc_ns: int, broadcast_utc_ns: int) -> int:
@@ -124,7 +149,7 @@ async def rewarm_submission_endpoint(
     if timeout_seconds <= 0:
         return
     try:
-        await gateway.rewarm_submission_endpoint(chain, timeout_seconds=timeout_seconds)
+        await gateway.warm_submission_endpoint(chain, timeout_seconds=timeout_seconds)
     except ChainError as error:
         logging.warn(f"Final RPC check failed; submission will still use this endpoint: {error}")
 

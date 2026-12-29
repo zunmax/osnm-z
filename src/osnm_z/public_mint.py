@@ -116,7 +116,10 @@ async def discover_seadrop_address(
     chain: ChainConfig,
     collection: CollectionMetadata,
 ) -> str:
-    """Discover SeaDrop through indexed config transactions, or use the canonical fallback."""
+    """Return the canonical SeaDrop when it holds a live drop, else search config transactions."""
+    if await _has_canonical_public_drop(gateway, chain, collection):
+        logging.success(f"Public mint contract resolved: {OPENSEA_SEADROP_ADDRESS}.")
+        return OPENSEA_SEADROP_ADDRESS
     last_error: ProtocolError | ChainError | PublicMintError | None = None
     for attempt in range(1, SEADROP_DISCOVERY_ATTEMPTS + 1):
         try:
@@ -217,6 +220,10 @@ def build_public_mint_action(
     available = context.config.max_total_mintable_by_wallet - stats.minter_quantity_minted
     if available < quantity or stats.total_supply + quantity > stats.max_supply:
         raise PublicMintError("public mint quantity exceeds current on-chain availability")
+    if stage.native_price_wei is not None and context.config.mint_price > stage.native_price_wei:
+        raise PublicMintError(
+            "the on-chain mint price is higher than the price OpenSea showed; nothing was sent"
+        )
     mint_value = context.config.mint_price * quantity
     if mint_value > UINT256_MAX:
         raise PublicMintError("public mint value overflows uint256")
@@ -310,6 +317,20 @@ async def _read_public_drop_configuration(
             raise recipients
         recipients = b""
     return config, recipients, results[2:]
+
+
+async def _has_canonical_public_drop(
+    gateway: ChainGateway, chain: ChainConfig, collection: CollectionMetadata
+) -> bool:
+    nft_argument = encode(["address"], [to_checksum_address(collection.address)])
+    try:
+        async with asyncio.timeout(SEADROP_DISCOVERY_TIMEOUT_SECONDS):
+            config, _, _ = await _read_public_drop_configuration(
+                gateway, chain, OPENSEA_SEADROP_ADDRESS, nft_argument, ()
+            )
+    except (ChainError, PublicMintError, TimeoutError):
+        return False
+    return config.end_time * NANOSECONDS_PER_SECOND > time.time_ns()
 
 
 async def _discover_seadrop_address_once(

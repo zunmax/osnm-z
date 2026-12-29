@@ -49,14 +49,17 @@ class PhaseWindow:
     ends_at: int | None
 
     def __post_init__(self) -> None:
-        if self.starts_at < 0 or (self.ends_at is not None and self.ends_at <= self.starts_at):
-            raise ValueError("phase end must be later than its start")
+        if self.starts_at < 0 or (self.ends_at is not None and self.ends_at < self.starts_at):
+            raise ValueError("phase end must not be earlier than its start")
 
     def execution_kind(self, current_timestamp: int) -> ExecutionKind:
+        # Creators close a stage by giving it the same start and end time.
+        if self.ends_at is not None and (
+            current_timestamp >= self.ends_at or self.ends_at == self.starts_at
+        ):
+            return ExecutionKind.ENDED
         if current_timestamp < self.starts_at:
             return ExecutionKind.SCHEDULED_AT
-        if self.ends_at is not None and current_timestamp >= self.ends_at:
-            return ExecutionKind.ENDED
         return ExecutionKind.IMMEDIATE
 
 

@@ -1,4 +1,4 @@
-"""Shared SeaDrop V1 identifiers and calldata stage extraction."""
+"""Shared SeaDrop V1 identifiers and calldata checks."""
 
 from eth_utils.address import to_checksum_address
 
@@ -29,3 +29,30 @@ def mint_action_stage_index(action: MintTransactionAction) -> int:
             raise MintError("OpenSea public mint data is incomplete")
         return 0
     raise MintError("OpenSea returned an unsupported mint function; cannot identify its stage")
+
+
+def validate_private_mint_action(
+    action: MintTransactionAction,
+    nft_contract: str,
+    wallet: str,
+    quantity: int,
+    maximum_value: int | None,
+) -> None:
+    """Compare calldata already accepted by mint_action_stage_index with the selected mint."""
+    calldata = action.calldata
+    minter = calldata[68:100]
+    if (
+        calldata[4:36] != bytes.fromhex(nft_contract[2:]).rjust(32, b"\0")
+        # A zero minter means the paying wallet receives the NFTs.
+        or (any(minter) and minter != bytes.fromhex(wallet[2:]).rjust(32, b"\0"))
+        or _uint_from_bytes(calldata[100:132], "big") != quantity
+        or (
+            calldata[:4] in _PRIVATE_MINT_SELECTORS
+            and action.value != _uint_from_bytes(calldata[132:164], "big") * quantity
+        )
+    ):
+        raise MintError("OpenSea mint data does not match the selected mint; nothing was sent")
+    if maximum_value is not None and action.value > maximum_value:
+        raise MintError(
+            "the price in OpenSea's mint data is higher than the price shown; nothing was sent"
+        )

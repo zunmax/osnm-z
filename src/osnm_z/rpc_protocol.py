@@ -16,7 +16,7 @@ from .transaction import SignedTransaction
 
 RPC_ERROR_DETAIL_LIMIT = 2 * 1024
 _RPC_ERROR_HEX_DATA = re.compile(r"\b(?:0[xX])?[0-9a-fA-F]{65,}\b")
-_RPC_ERROR_URL = re.compile(r"https?://[^\s\"'<>]+", re.IGNORECASE)
+_RPC_ERROR_URL = re.compile(r"(?:https?|wss?)://[^\s\"'<>]+", re.IGNORECASE)
 
 
 class ChainError(RuntimeError):

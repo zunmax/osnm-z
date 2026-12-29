@@ -10,7 +10,7 @@ from enum import Enum
 from . import logging
 from .config import DEFAULT_OPENSEA_ATTEMPTS
 from .errors import MintError
-from .opensea_protocol import ErrorKind, ProtocolError, is_transient_http_status
+from .opensea_protocol import ErrorKind, ProtocolError
 from .phase_selection import current_unix_timestamp
 from .rpc_protocol import ChainError
 from .scheduling import NANOSECONDS_PER_SECOND
@@ -111,16 +111,15 @@ async def retry_committed_operation[T](
 
 def classify_private_action_retry(
     error: ProtocolError,
-    stage_started_when_requested: bool,
+    is_stage_switch_complete: bool,
 ) -> PrivateActionRetryDisposition:
-    """Retry transient errors and allow selected rejections before the local stage start."""
-    if error.kind in {ErrorKind.TRANSPORT, ErrorKind.RATE_LIMITED}:
-        return PrivateActionRetryDisposition.TRANSIENT
-    if (
-        error.kind is ErrorKind.HTTP
-        and error.status is not None
-        and is_transient_http_status(error.status)
-    ):
+    """Retry failed requests, and stage rejections until OpenSea has switched stages."""
+    if error.kind in {
+        ErrorKind.TRANSPORT,
+        ErrorKind.RATE_LIMITED,
+        ErrorKind.HTTP,
+        ErrorKind.COMPATIBILITY,
+    }:
         return PrivateActionRetryDisposition.TRANSIENT
     if error.kind in {
         ErrorKind.AUTHENTICATION,
@@ -131,7 +130,7 @@ def classify_private_action_retry(
         return PrivateActionRetryDisposition.REAUTHENTICATE
     if error.kind is ErrorKind.MINT_STAGE_NOT_OPEN:
         return PrivateActionRetryDisposition.PREOPEN
-    if not stage_started_when_requested and error.kind in {
+    if not is_stage_switch_complete and error.kind in {
         ErrorKind.MINT_INSUFFICIENT_FUNDS,
         ErrorKind.MINT_WALLET_INELIGIBLE,
         ErrorKind.MINT_LIMIT_EXCEEDED,

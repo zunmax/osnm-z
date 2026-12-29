@@ -56,14 +56,14 @@ class LaunchClock:
 
 
 async def wait_until_utc_ns(target_utc_ns: int) -> None:
-    """Wait for system UTC, yielding near Windows deadlines to avoid timer rounding."""
+    """Wait for system UTC, rereading it each second so a clock correction cannot delay launch."""
     validate_utc_timestamp_ns(target_utc_ns)
     while True:
         remaining_ns = target_utc_ns - time.time_ns()
         if remaining_ns <= 0:
             return
         sleep_ns = max(0, remaining_ns - _FINAL_YIELD_WINDOW_NS)
-        await asyncio.sleep(min(sleep_ns / NANOSECONDS_PER_SECOND, 60.0))
+        await asyncio.sleep(min(sleep_ns / NANOSECONDS_PER_SECOND, 1.0))
 
 
 _RFC3339 = re.compile(

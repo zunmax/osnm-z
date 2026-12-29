@@ -34,6 +34,8 @@ from .public_mint import (
 from .scheduling import SystemUtcClock
 from .signing import WalletSigner
 
+CLOCK_WARNING_THRESHOLD_SECONDS = 0.2
+
 
 async def execute_command(command: str) -> None:
     if command not in {"mint", "doctor"}:
@@ -128,6 +130,13 @@ async def run_mint(config: AppConfig, signer: WalletSigner) -> None:
                     f"Eligibility unavailable; only public stages can be selected: {error}"
                 )
                 eligibility = public_only_eligibility(metadata)
+        clock_error = client.minimum_clock_error_seconds()
+        if abs(clock_error) >= CLOCK_WARNING_THRESHOLD_SECONDS:
+            direction = "fast" if clock_error > 0 else "slow"
+            logging.warn(
+                f"This computer's clock is at least {abs(clock_error):.1f} seconds {direction}. "
+                "Synchronize it, or the mint will be sent at the wrong time."
+            )
         system_clock = SystemUtcClock()
         options = build_phase_options(metadata, eligibility, system_clock.now_seconds())
         logging.section("Phase selection")

@@ -104,11 +104,12 @@ _ERROR_MESSAGES = {
 class ProtocolError(RuntimeError):
     """An OpenSea request, authentication, or response-decoding operation failed."""
 
-    __slots__ = ("kind", "status")
+    __slots__ = ("kind", "retry_after_seconds", "status")
 
     def __init__(self, kind: ErrorKind, status: int | None = None) -> None:
         self.kind = kind
         self.status = status
+        self.retry_after_seconds: float | None = None
         if kind is ErrorKind.AUTHENTICATION:
             message = f"OpenSea sign-in failed with HTTP status {status}"
         elif kind is ErrorKind.HTTP:
@@ -269,6 +270,8 @@ def classify_graphql_errors(errors: list[object]) -> ProtocolError:
             return ProtocolError(ErrorKind.AUTHENTICATION_REQUIRED)
         if "rate limit" in message or "too many requests" in message:
             return ProtocolError(ErrorKind.RATE_LIMITED)
+        if codes & {"INTERNAL", "INTERNAL_ERROR", "INTERNAL_SERVER_ERROR", "UNAVAILABLE"}:
+            return ProtocolError(ErrorKind.TRANSPORT)
     return ProtocolError(ErrorKind.COMPATIBILITY)
 
 
@@ -772,7 +775,7 @@ def validate_stage_identity(drop_kind: str, stage_kind: str, stage_type: str) ->
 def validate_stage_time_window(start_time: str | None, end_time: str | None) -> None:
     starts_at = parse_stage_time(start_time) if start_time is not None else 0
     ends_at = parse_stage_time(end_time) if end_time is not None else None
-    if ends_at is not None and ends_at <= starts_at:
+    if ends_at is not None and ends_at < starts_at:
         raise ProtocolError(ErrorKind.COMPATIBILITY)
 
 
@@ -785,17 +788,14 @@ def parse_stage_time(value: str) -> int:
 
 def is_retryable_request_error(error: ProtocolError) -> bool:
     """Return whether a complete OpenSea request may be retried safely."""
-    if error.kind in {ErrorKind.TRANSPORT, ErrorKind.RATE_LIMITED}:
-        return True
-    return (
-        error.kind in {ErrorKind.HTTP, ErrorKind.AUTHENTICATION}
-        and error.status is not None
-        and is_transient_http_status(error.status)
-    )
-
-
-def is_transient_http_status(status: int) -> bool:
-    return status in {408, 425, 429} or 500 <= status <= 599
+    # OpenSea can refuse one sign-in or eligibility request and accept the next.
+    return error.kind in {
+        ErrorKind.TRANSPORT,
+        ErrorKind.RATE_LIMITED,
+        ErrorKind.HTTP,
+        ErrorKind.AUTHENTICATION,
+        ErrorKind.AUTHENTICATION_REQUIRED,
+    }
 
 
 def _object(value: object, required: set[str]) -> dict[str, Any]:

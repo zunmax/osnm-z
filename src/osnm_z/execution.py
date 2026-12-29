@@ -62,11 +62,12 @@ from .phase_selection import (
 from .public_mint import (
     PublicMintBroadcastPlan,
     PublicMintContext,
+    PublicMintStats,
     build_public_mint_action,
     public_mint_broadcast_plan,
     resolve_public_mint_context_and_stats,
 )
-from .rpc_protocol import SubmissionInputs
+from .rpc_protocol import ChainError, SubmissionInputs, WalletSnapshot
 from .scheduling import (
     NANOSECONDS_PER_MILLISECOND,
     NANOSECONDS_PER_SECOND,
@@ -282,12 +283,15 @@ async def _run_mint_launch(context: MintExecutionContext) -> TransactionExecutio
             wait_until_utc_synchronized(funding_check_utc_ns),
             countdown_utc_ns=launch_utc_ns,
         )
-        balance = await retry_wallet_balance(
-            context.gateway,
-            context.chain,
-            wallet,
-            nonce_cutoff_ns,
-        )
+        try:
+            balance = await retry_wallet_balance(
+                context.gateway,
+                context.chain,
+                wallet,
+                nonce_refresh_utc_ns,
+            )
+        except ChainError as error:
+            logging.warn(f"Balance check failed; using the earlier balance: {error}")
     mint_value = action.value if is_public else snapshot.expected_mint_value
     ensure_single_wallet_funding(
         context.config,
@@ -303,81 +307,54 @@ async def _run_mint_launch(context: MintExecutionContext) -> TransactionExecutio
             launch_clock.wait_until_lead_ns(max(0, launch_utc_ns - nonce_refresh_utc_ns)),
             countdown_utc_ns=launch_utc_ns,
         )
-        wallet_refresh = retry_wallet_launch_snapshot(
-            context.gateway,
-            context.chain,
-            wallet,
-            context.config.fees,
-            deadline_ns=nonce_cutoff_ns,
-        )
-        if is_public:
-            refreshed_wallet, refreshed_public_data, _ = await gather_fail_fast(
-                wallet_refresh,
-                retry_committed_operation(
-                    "Public mint settings refresh",
-                    lambda: resolve_public_mint_context_and_stats(
-                        context.gateway,
-                        context.chain,
-                        context.metadata,
-                        wallet,
-                        _require_public_mint_target(context),
-                        utc_now_ns(),
-                    ),
-                    public_context_result.config.end_time,
-                    context.config.opensea.attempts,
-                    context.config.opensea.retry_interval_ms,
-                    recovery_deadline_ns=nonce_cutoff_ns,
-                    attempt_timeout_seconds=SINGLE_RPC_WARMUP_TIMEOUT_SECONDS,
-                ),
-                rewarm_submission_endpoint(
-                    context.gateway, context.chain, deadline_ns=nonce_cutoff_ns
-                ),
-            )
-        else:
-            refreshed_wallet, _ = await gather_fail_fast(
-                wallet_refresh,
-                rewarm_submission_endpoint(
-                    context.gateway, context.chain, deadline_ns=nonce_cutoff_ns
-                ),
-            )
-            refreshed_public_data = None
-        balance = refreshed_wallet.balance
-        inputs = refreshed_wallet.submission_inputs
-        if refreshed_public_data is not None:
-            refreshed_public_context, refreshed_stats = refreshed_public_data
-            _validate_public_t10_window(public_context_result, refreshed_public_context)
-            submission_context = replace(
-                submission_context, phase_ends_at=refreshed_public_context.config.end_time
-            )
-            action = build_public_mint_action(
-                context.metadata,
-                context.selected_stage,
-                refreshed_public_context,
-                refreshed_stats,
+        try:
+            refreshed_wallet, refreshed_public_data = await _refresh_launch_data(
+                context,
                 wallet,
-                context.quantity,
+                public_context_result.config.end_time if is_public else None,
+                nonce_cutoff_ns,
             )
-        if prepared is not None:
-            refreshed_fees = initial_transaction_fees(
-                context.config.fees, inputs.fee_estimate, scheduled=True
+        except (ChainError, TimeoutError) as error:
+            detail = str(error) or "request timed out"
+            logging.warn(f"Final wallet refresh failed; minting with the earlier data: {detail}")
+        else:
+            balance = refreshed_wallet.balance
+            inputs = refreshed_wallet.submission_inputs
+            if refreshed_public_data is not None:
+                refreshed_public_context, refreshed_stats = refreshed_public_data
+                _validate_public_t10_window(public_context_result, refreshed_public_context)
+                submission_context = replace(
+                    submission_context, phase_ends_at=refreshed_public_context.config.end_time
+                )
+                action = build_public_mint_action(
+                    context.metadata,
+                    context.selected_stage,
+                    refreshed_public_context,
+                    refreshed_stats,
+                    wallet,
+                    context.quantity,
+                )
+            if prepared is not None:
+                refreshed_fees = initial_transaction_fees(
+                    context.config.fees, inputs.fee_estimate, scheduled=True
+                )
+                prepared = refresh_prepared_public_mint(
+                    submission_context,
+                    prepared,
+                    action,
+                    inputs.pending_nonce,
+                    refreshed_fees,
+                )
+            refreshed_mint_value = action.value if is_public else snapshot.expected_mint_value
+            ensure_single_wallet_funding(
+                context.config,
+                context.gas_limit,
+                refreshed_mint_value,
+                inputs.fee_estimate,
+                balance,
+                scheduled=True,
             )
-            prepared = refresh_prepared_public_mint(
-                submission_context,
-                prepared,
-                action,
-                inputs.pending_nonce,
-                refreshed_fees,
-            )
-        refreshed_mint_value = action.value if is_public else snapshot.expected_mint_value
-        ensure_single_wallet_funding(
-            context.config,
-            context.gas_limit,
-            refreshed_mint_value,
-            inputs.fee_estimate,
-            balance,
-            scheduled=True,
-        )
-        logging.success("Final wallet checks complete.")
+            logging.success("Final wallet checks complete.")
     if scheduled_launch:
         await logging.animate(
             "Waiting for the final RPC connection check",
@@ -442,6 +419,49 @@ async def _run_mint_launch(context: MintExecutionContext) -> TransactionExecutio
             await wait_until_utc_ns(launch_utc_ns)
     assert prepared is not None
     return await submit_prepared_mint(submission_context, prepared)
+
+
+async def _refresh_launch_data(
+    context: MintExecutionContext,
+    wallet: str,
+    public_ends_at: int | None,
+    deadline_ns: int,
+) -> tuple[WalletSnapshot, tuple[PublicMintContext, PublicMintStats] | None]:
+    """Read the wallet again, and the public mint settings when `public_ends_at` is given."""
+    wallet_refresh = retry_wallet_launch_snapshot(
+        context.gateway,
+        context.chain,
+        wallet,
+        context.config.fees,
+        deadline_ns=deadline_ns,
+    )
+    connection_check = rewarm_submission_endpoint(
+        context.gateway, context.chain, deadline_ns=deadline_ns
+    )
+    if public_ends_at is None:
+        refreshed_wallet, _ = await gather_fail_fast(wallet_refresh, connection_check)
+        return refreshed_wallet, None
+    refreshed_wallet, refreshed_public_data, _ = await gather_fail_fast(
+        wallet_refresh,
+        retry_committed_operation(
+            "Public mint settings refresh",
+            lambda: resolve_public_mint_context_and_stats(
+                context.gateway,
+                context.chain,
+                context.metadata,
+                wallet,
+                _require_public_mint_target(context),
+                utc_now_ns(),
+            ),
+            public_ends_at,
+            context.config.opensea.attempts,
+            context.config.opensea.retry_interval_ms,
+            recovery_deadline_ns=deadline_ns,
+            attempt_timeout_seconds=SINGLE_RPC_WARMUP_TIMEOUT_SECONDS,
+        ),
+        connection_check,
+    )
+    return refreshed_wallet, refreshed_public_data
 
 
 async def prepare_single_wallet_launch(

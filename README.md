@@ -10,22 +10,38 @@
   </tr>
 </table>
 
-A Python CLI tool for minting ERC-721 NFTs from OpenSea SeaDrop collections. Each
-run uses **one wallet and one selected phase**, supporting public sales, signed
-allowlists, and Merkle allowlists. The configured wallet pays for the mint and gas
-and receives the NFTs.
+OSNM-Z is a Python tool that you run in a terminal. It mints ERC-721 NFTs from OpenSea
+SeaDrop collections for you, at the moment the mint opens. Each run uses **one wallet and
+one selected phase**. It supports public sales, signed allowlists, and Merkle allowlists.
+Your wallet pays for the mint and gas, and the NFTs arrive in the same wallet.
 
-<h3 id="install">Install the tool</h3>
+**You need three things before you start:**
 
+- **A wallet private key.** The tool signs the mint with it.
+- **Coins in that wallet.** They pay for the mint price and gas, which is the network fee.
+- **An RPC URL.** This is the web address that connects the tool to the blockchain. You get
+  one from an RPC provider, and it must be for the same blockchain as the collection.
+
+Follow the steps below from top to bottom. You do steps 1 and 2 only once. For every mint
+after that, start at step 3.
+
+<h3 id="install">1. Install the tool</h3>
+
+> **When to do this:** once, well before your first mint.
+>
 > The sections below cover the major operating systems and commonly used terminals:
 > Windows with PowerShell or Command Prompt, Linux with Bash, and macOS with Zsh or
 > Bash. **Click the ▸ icon next to your operating system and terminal to expand its
 > steps**, then complete each step in order.
 >
+> You will install two helpers: Git, which downloads the tool, and uv, which installs
+> Python and everything else the tool needs.
+>
 > <details>
 > <summary><b>Windows, PowerShell</b></summary>
 >
-> 1. Open Windows PowerShell 5.1 or PowerShell 7 and check whether Git is installed:
+> 1. Open Windows PowerShell 5.1 or PowerShell 7 and check whether Git is installed. If
+>    you see a version number, skip step 2:
 >
 >    ```powershell
 >    git --version
@@ -47,13 +63,14 @@ and receives the NFTs.
 >    powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "irm https://astral.sh/uv/install.ps1 | iex"
 >    ```
 >
-> 4. Close and reopen PowerShell, then confirm that uv is available:
+> 4. Close and reopen PowerShell, then confirm that uv is available. You should see a
+>    version number:
 >
 >    ```powershell
 >    uv --version
 >    ```
 >
-> 5. Clone the repository:
+> 5. Download the tool by cloning its repository:
 >
 >    ```powershell
 >    git clone https://github.com/zunmax/osnm-z.git
@@ -71,13 +88,13 @@ and receives the NFTs.
 >    uv python install 3.12
 >    ```
 >
-> 8. Create the project environment from the locked dependencies:
+> 8. Install everything the tool needs, in the exact versions it was made for:
 >
 >    ```powershell
 >    uv sync --frozen --python 3.12
 >    ```
 >
-> 9. Create your private configuration file:
+> 9. Create your private configuration file, called `.env`:
 >
 >    ```powershell
 >    Copy-Item -LiteralPath '.env.example' -Destination '.env'
@@ -96,7 +113,8 @@ and receives the NFTs.
 > <details>
 > <summary><b>Windows, Command Prompt (CMD)</b></summary>
 >
-> 1. Open Command Prompt and check whether Git is installed:
+> 1. Open Command Prompt and check whether Git is installed. If you see a version number,
+>    skip step 2:
 >
 >    ```bat
 >    git --version
@@ -118,13 +136,14 @@ and receives the NFTs.
 >    powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "irm https://astral.sh/uv/install.ps1 | iex"
 >    ```
 >
-> 4. Close and reopen Command Prompt, then confirm that uv is available:
+> 4. Close and reopen Command Prompt, then confirm that uv is available. You should see a
+>    version number:
 >
 >    ```bat
 >    uv --version
 >    ```
 >
-> 5. Clone the repository:
+> 5. Download the tool by cloning its repository:
 >
 >    ```bat
 >    git clone https://github.com/zunmax/osnm-z.git
@@ -142,13 +161,13 @@ and receives the NFTs.
 >    uv python install 3.12
 >    ```
 >
-> 8. Create the project environment from the locked dependencies:
+> 8. Install everything the tool needs, in the exact versions it was made for:
 >
 >    ```bat
 >    uv sync --frozen --python 3.12
 >    ```
 >
-> 9. Create your private configuration file:
+> 9. Create your private configuration file, called `.env`:
 >
 >    ```bat
 >    copy ".env.example" ".env"
@@ -167,7 +186,8 @@ and receives the NFTs.
 > <details>
 > <summary><b>Linux</b></summary>
 >
-> 1. Open a Bash terminal and check whether Git is installed:
+> 1. Open a Bash terminal and check whether Git is installed. If you see a version number,
+>    skip step 2:
 >
 >    ```bash
 >    git --version
@@ -209,13 +229,14 @@ and receives the NFTs.
 >    wget -qO- https://astral.sh/uv/install.sh | sh
 >    ```
 >
-> 4. Close and reopen the terminal, then confirm that uv is available:
+> 4. Close and reopen the terminal, then confirm that uv is available. You should see a
+>    version number:
 >
 >    ```bash
 >    uv --version
 >    ```
 >
-> 5. Clone the repository:
+> 5. Download the tool by cloning its repository:
 >
 >    ```bash
 >    git clone https://github.com/zunmax/osnm-z.git
@@ -233,13 +254,13 @@ and receives the NFTs.
 >    uv python install 3.12
 >    ```
 >
-> 8. Create the project environment from the locked dependencies:
+> 8. Install everything the tool needs, in the exact versions it was made for:
 >
 >    ```bash
 >    uv sync --frozen --python 3.12
 >    ```
 >
-> 9. Create your private configuration file:
+> 9. Create your private configuration file, called `.env`:
 >
 >    ```bash
 >    cp .env.example .env
@@ -253,7 +274,8 @@ and receives the NFTs.
 > <details>
 > <summary><b>macOS</b></summary>
 >
-> 1. Open Terminal using Zsh or Bash and check whether Git is installed:
+> 1. Open Terminal using Zsh or Bash and check whether Git is installed. If you see a
+>    version number, skip step 2:
 >
 >    ```sh
 >    git --version
@@ -275,13 +297,14 @@ and receives the NFTs.
 >    curl -LsSf https://astral.sh/uv/install.sh | sh
 >    ```
 >
-> 4. Close and reopen Terminal, then confirm that uv is available:
+> 4. Close and reopen Terminal, then confirm that uv is available. You should see a version
+>    number:
 >
 >    ```sh
 >    uv --version
 >    ```
 >
-> 5. Clone the repository:
+> 5. Download the tool by cloning its repository:
 >
 >    ```sh
 >    git clone https://github.com/zunmax/osnm-z.git
@@ -299,13 +322,13 @@ and receives the NFTs.
 >    uv python install 3.12
 >    ```
 >
-> 8. Create the project environment from the locked dependencies:
+> 8. Install everything the tool needs, in the exact versions it was made for:
 >
 >    ```sh
 >    uv sync --frozen --python 3.12
 >    ```
 >
-> 9. Create your private configuration file:
+> 9. Create your private configuration file, called `.env`:
 >
 >    ```sh
 >    cp .env.example .env
@@ -315,11 +338,16 @@ and receives the NFTs.
 >
 > </details>
 
-<h3 id="wallet-setup">Wallet setup</h3>
+<h3 id="wallet-setup">2. Wallet setup</h3>
 
-> The setup commands copy [`.env.example`](.env.example) to `.env`. Run the copy
-> command only during first-time setup so an existing `.env` is not overwritten.
-> Edit `.env`, set the required values, and save it before running the tool:
+> **When to do this:** once, right after installing. Come back here when you want to change
+> your wallet, RPC, or gas limit.
+>
+> The tool reads your wallet and RPC from the `.env` file. You created it in step 1 by
+> copying [`.env.example`](.env.example). Run that copy command only during first-time
+> setup, so an existing `.env` is not overwritten.
+>
+> Open `.env`, set these four values, and save the file:
 >
 > ```dotenv
 > WALLET_KEY=0x<64-hex-character-private-key>
@@ -328,19 +356,31 @@ and receives the NFTs.
 > GAS_LIMIT=300000
 > ```
 >
-> Replace the wallet and RPC placeholders. **Keep your private key and `.env` private.**
-> `GAS_LIMIT=300000` is an example; choose a limit suitable for the mint. The tool
-> does not estimate gas during submission.
+> - `WALLET_KEY` is your wallet's private key. Replace the whole placeholder, including
+>   `<` and `>`.
+> - `RPC_URL` is the web address from your RPC provider.
+> - `FEE_AUTOMATIC=true` lets the tool choose the gas fee for you.
+> - `GAS_LIMIT` is the most gas the mint may use. `300000` is an example; choose a limit
+>   suitable for the mint. The tool does not estimate gas during submission.
+>
+> **Keep your private key and `.env` private.** Anyone who has the key controls the wallet.
 
-<h3 id="check">Check everything</h3>
+<h3 id="check">3. Check everything</h3>
 
+> **When to do this:** before every mint, while you still have time to fix a problem.
+>
 > Run these commands from the `osnm-z` directory. They are the same in every terminal.
 >
-> Check your settings, wallet key, and RPC without sending a transaction:
+> This command checks your settings, wallet key, and RPC. It does not send a transaction:
 >
 > ```console
 > uv run --frozen osnm-z doctor
 > ```
+>
+> If you see `RPC is ready`, your wallet key and RPC work. If you see an error, read its
+> message, correct `.env`, and run the command again.
+>
+> Then get your computer ready:
 >
 > - Keep your system clock synchronized and allow outgoing UDP port 123. The tool uses
 >   internet time and warns you if it must follow your computer's clock instead.
@@ -348,44 +388,68 @@ and receives the NFTs.
 >   but it cannot stop sleep when the lid is closed.
 > - Do not send other transactions from the same wallet while minting.
 
-<h3 id="mint">Start the mint</h3>
+<h3 id="mint">4. Start the mint</h3>
 
+> **When to do this:** a few minutes before the mint opens, so you have time to answer the
+> questions. If the mint is already open, start now.
+>
 > ```console
 > uv run --frozen osnm-z mint
 > ```
 >
-> 1. Enter an OpenSea collection slug, collection or mint URL, or NFT contract address.
-> 2. Choose a phase by its number. If the collection has only one, the tool chooses it.
->    `eligibility unknown` means the check did not complete; run the command again.
-> 3. Enter the quantity, or press Enter for one NFT.
-> 4. Keep the tool running. It counts down to the opening, mints, and checks the receipt.
+> The tool asks you a few questions:
+>
+> 1. **Which collection?** Enter an OpenSea collection slug, collection or mint URL, or NFT
+>    contract address. The slug is the collection's name in its OpenSea link.
+> 2. **Which phase?** Choose a phase by its number. If the collection has only one, the tool
+>    chooses it. `eligibility unknown` means the check did not complete; run the command
+>    again.
+> 3. **How many?** Enter the quantity, or press Enter for one NFT.
+>
+> After that, keep the tool running. It counts down to the opening, mints, and checks the
+> receipt.
 >
 > Check the mint price that the tool shows. It sends nothing if the final price is higher,
 > and warns you if OpenSea supplies no price to compare.
+>
+> Changed your mind? Type `q` at the phase or quantity question to cancel.
 
-<h3 id="opening">The tool works alone</h3>
+<h3 id="opening">5. Let the tool work</h3>
 
+> **When this happens:** during the countdown. You do not need to press anything.
+>
 > Leave the terminal open. For a scheduled phase, the tool does this for you:
 >
 > | Time to opening | What the tool does |
 > | ---: | --- |
-> | 60 seconds | Starts preparing an allowlist mint. A public mint is prepared as soon as you confirm it. |
+> | 60 seconds | Starts preparing an allowlist mint. A public mint is prepared as soon as you enter the quantity. |
 > | 45 seconds | Checks that the wallet can pay for the mint and gas. |
 > | 10 seconds | Reads the wallet state one last time. |
 > | 2 seconds | Checks the RPC connection. |
 > | 0 | Sends the mint. For an allowlist, it first gets the signed mint data from OpenSea. |
 
-<h3 id="result">Read the result</h3>
+<h3 id="result">6. Read the result</h3>
 
-> The tool checks the receipt and prints the transaction hash.
+> **When to do this:** right after the mint is sent.
 >
-> If the result is unconfirmed, check the printed transaction hash before running the tool
-> again, because a new run signs a new transaction.
+> The tool checks the receipt and prints the transaction hash, which is the ID of your
+> transaction on the blockchain.
+>
+> - `Minted` means it worked, and the NFTs are in your wallet.
+> - `mint transaction reverted` means the blockchain refused the mint. You received no NFT,
+>   but the network still charged gas.
+> - `Mint not confirmed` means the tool could not see the result in time. The mint may still
+>   have worked. Check the printed transaction hash in a block explorer before running the
+>   tool again, because a new run signs a new transaction and could mint twice.
 
 <h3 id="settings">Configuration</h3>
 
+> **When to use this:** only when you want to change how the tool behaves. The four values
+> from [Wallet setup](#wallet-setup) are enough for a normal mint.
+>
 > The tool reads its settings from `.env`. Unknown and duplicate keys are rejected.
-> [`.env.example`](.env.example) lists all supported settings.
+> [`.env.example`](.env.example) lists all supported settings. Times ending in `_MS` are in
+> milliseconds, so `1000` is one second.
 >
 > **Wallet and transaction settings**
 >

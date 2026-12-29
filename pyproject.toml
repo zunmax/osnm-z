@@ -47,7 +47,6 @@ packages = ["src/osnm_z"]
 include = [
   "src/osnm_z/**/*.py",
   "assets/osnm-z.svg",
-  "assets/readme/*.svg",
   ".env.example",
   "README.md",
   "LICENSE",

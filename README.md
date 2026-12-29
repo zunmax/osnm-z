@@ -1,30 +1,51 @@
-<table align="center">
-  <tr>
-    <td align="center" width="120">
-      <img src="assets/osnm-z.svg" alt="OSNM-Z Mint Bot logo" width="100" />
-    </td>
-    <td align="center">
-      <h1>OSNM-Z</h1>
-      <h3>Single-wallet Python CLI for OpenSea NFT mints</h3>
-    </td>
-  </tr>
-</table>
+<!-- Lines break only inside tags here: a space between two tags pushes the last tile to a new row. -->
+<p><picture><source
+  media="(prefers-color-scheme: dark) and (max-width: 600px)" srcset="assets/readme/hero-dark-phone.svg"><source
+  media="(max-width: 600px)" srcset="assets/readme/hero-phone.svg"><source
+  media="(prefers-color-scheme: dark)" srcset="assets/readme/hero-dark.svg"><img
+  src="assets/readme/hero.svg" alt="OSNM-Z: single-wallet Python CLI for OpenSea NFT mints" width="66%"></picture><picture><source
+  media="(prefers-color-scheme: dark) and (max-width: 600px)" srcset="assets/readme/facts-dark-phone.svg"><source
+  media="(max-width: 600px)" srcset="assets/readme/facts-phone.svg"><source
+  media="(prefers-color-scheme: dark)" srcset="assets/readme/facts-dark.svg"><img
+  src="assets/readme/facts.svg" alt="One wallet, one phase per run, internet time" width="34%"></picture></p>
+
+<p><a href="#install"><picture><source
+  media="(prefers-color-scheme: dark) and (max-width: 600px)" srcset="assets/readme/go-install-dark-phone.svg"><source
+  media="(max-width: 600px)" srcset="assets/readme/go-install-phone.svg"><source
+  media="(prefers-color-scheme: dark)" srcset="assets/readme/go-install-dark.svg"><img
+  src="assets/readme/go-install.svg" alt="Install" width="25%"></picture></a><a href="#wallet-setup"><picture><source
+  media="(prefers-color-scheme: dark) and (max-width: 600px)" srcset="assets/readme/go-wallet-dark-phone.svg"><source
+  media="(max-width: 600px)" srcset="assets/readme/go-wallet-phone.svg"><source
+  media="(prefers-color-scheme: dark)" srcset="assets/readme/go-wallet-dark.svg"><img
+  src="assets/readme/go-wallet.svg" alt="Set up" width="25%"></picture></a><a href="#mint"><picture><source
+  media="(prefers-color-scheme: dark) and (max-width: 600px)" srcset="assets/readme/go-mint-dark-phone.svg"><source
+  media="(max-width: 600px)" srcset="assets/readme/go-mint-phone.svg"><source
+  media="(prefers-color-scheme: dark)" srcset="assets/readme/go-mint-dark.svg"><img
+  src="assets/readme/go-mint.svg" alt="Mint" width="25%"></picture></a><a href="#settings"><picture><source
+  media="(prefers-color-scheme: dark) and (max-width: 600px)" srcset="assets/readme/go-settings-dark-phone.svg"><source
+  media="(max-width: 600px)" srcset="assets/readme/go-settings-phone.svg"><source
+  media="(prefers-color-scheme: dark)" srcset="assets/readme/go-settings-dark.svg"><img
+  src="assets/readme/go-settings.svg" alt="Settings" width="25%"></picture></a></p>
 
 A Python CLI tool for minting ERC-721 NFTs from OpenSea SeaDrop collections. Each
 run uses **one wallet and one selected phase**, supporting public sales, signed
 allowlists, and Merkle allowlists. The configured wallet pays for the mint and gas
 and receives the NFTs.
 
-<h2 align="center">Installation</h2>
+<h2 id="install">Install</h2>
 
 The sections below cover the major operating systems and commonly used terminals:
 Windows with PowerShell or Command Prompt, Linux with Bash, and macOS with Zsh or
 Bash. Follow the section for your operating system and terminal, completing each
 step in order.
 
-<h3 align="center">Windows</h3>
-
-<h4 align="center">PowerShell</h4>
+<details>
+<summary><picture>
+  <source media="(prefers-color-scheme: dark) and (max-width: 600px)" srcset="assets/readme/open-powershell-dark-phone.svg">
+  <source media="(max-width: 600px)" srcset="assets/readme/open-powershell-phone.svg">
+  <source media="(prefers-color-scheme: dark)" srcset="assets/readme/open-powershell-dark.svg">
+  <img src="assets/readme/open-powershell.svg" alt="PowerShell: Windows PowerShell 5.1 or 7" width="94%" align="absmiddle">
+</picture></summary>
 
 1. Open Windows PowerShell 5.1 or PowerShell 7 and check whether Git is installed:
 
@@ -92,7 +113,15 @@ step in order.
 
     Follow [Wallet setup](#wallet-setup) to fill in the required values and save the file.
 
-<h4 align="center">Command Prompt (CMD)</h4>
+</details>
+
+<details>
+<summary><picture>
+  <source media="(prefers-color-scheme: dark) and (max-width: 600px)" srcset="assets/readme/open-cmd-dark-phone.svg">
+  <source media="(max-width: 600px)" srcset="assets/readme/open-cmd-phone.svg">
+  <source media="(prefers-color-scheme: dark)" srcset="assets/readme/open-cmd-dark.svg">
+  <img src="assets/readme/open-cmd.svg" alt="Command Prompt: Windows CMD" width="94%" align="absmiddle">
+</picture></summary>
 
 1. Open Command Prompt and check whether Git is installed:
 
@@ -160,7 +189,15 @@ step in order.
 
     Follow [Wallet setup](#wallet-setup) to fill in the required values and save the file.
 
-<h3 align="center">Linux</h3>
+</details>
+
+<details>
+<summary><picture>
+  <source media="(prefers-color-scheme: dark) and (max-width: 600px)" srcset="assets/readme/open-linux-dark-phone.svg">
+  <source media="(max-width: 600px)" srcset="assets/readme/open-linux-phone.svg">
+  <source media="(prefers-color-scheme: dark)" srcset="assets/readme/open-linux-dark.svg">
+  <img src="assets/readme/open-linux.svg" alt="Linux: Bash" width="94%" align="absmiddle">
+</picture></summary>
 
 1. Open a Bash terminal and check whether Git is installed:
 
@@ -243,7 +280,15 @@ step in order.
 10. Open `.env` in your preferred plain-text editor, then follow
     [Wallet setup](#wallet-setup).
 
-<h3 align="center">macOS</h3>
+</details>
+
+<details>
+<summary><picture>
+  <source media="(prefers-color-scheme: dark) and (max-width: 600px)" srcset="assets/readme/open-macos-dark-phone.svg">
+  <source media="(max-width: 600px)" srcset="assets/readme/open-macos-phone.svg">
+  <source media="(prefers-color-scheme: dark)" srcset="assets/readme/open-macos-dark.svg">
+  <img src="assets/readme/open-macos.svg" alt="macOS: Zsh or Bash" width="94%" align="absmiddle">
+</picture></summary>
 
 1. Open Terminal using Zsh or Bash and check whether Git is installed:
 
@@ -305,7 +350,9 @@ step in order.
 
 10. Open `.env` in your preferred plain-text editor and follow [Wallet setup](#wallet-setup).
 
-<h2 id="wallet-setup" align="center">Wallet setup</h2>
+</details>
+
+<h2 id="wallet-setup">Set up your wallet</h2>
 
 The setup commands copy [`.env.example`](.env.example) to `.env`. Run the copy
 command only during first-time setup so an existing `.env` is not overwritten.
@@ -318,11 +365,27 @@ FEE_AUTOMATIC=true
 GAS_LIMIT=300000
 ```
 
+<table>
+<tr>
+<td width="33%" valign="top">
+
+**Your key stays yours**
+
 Replace the wallet and RPC placeholders. Keep your private key and `.env` private.
+
+</td>
+<td width="67%" valign="top">
+
+**You choose the gas limit**
+
 `GAS_LIMIT=300000` is an example; choose a limit suitable for the mint. The tool
 does not estimate gas during submission.
 
-<h2 align="center">Usage</h2>
+</td>
+</tr>
+</table>
+
+<h2 id="mint">Mint</h2>
 
 Run these commands from the `osnm-z` directory. They are the same in every terminal.
 
@@ -338,13 +401,22 @@ Start a mint:
 uv run --frozen osnm-z mint
 ```
 
+<table>
+<tr>
+<th width="50%" align="left">What you do</th>
+<th width="50%" align="left">Before you mint</th>
+</tr>
+<tr>
+<td valign="top">
+
 1. Enter an OpenSea collection slug, collection or mint URL, or NFT contract address.
 2. Choose a phase by its number. If the collection has only one, the tool chooses it.
    `eligibility unknown` means the check did not complete; run the command again.
 3. Enter the quantity, or press Enter for one NFT.
 4. Keep the tool running. It counts down to the opening, mints, and checks the receipt.
 
-Before you mint:
+</td>
+<td valign="top">
 
 - Keep your system clock synchronized and allow outgoing UDP port 123. The tool uses
   internet time and warns you if it must follow your computer's clock instead.
@@ -354,6 +426,10 @@ Before you mint:
 - If the result is unconfirmed, check the printed transaction hash before running the tool
   again, because a new run signs a new transaction.
 
+</td>
+</tr>
+</table>
+
 Show help or the version:
 
 ```console
@@ -361,12 +437,18 @@ uv run --frozen osnm-z --help
 uv run --frozen osnm-z --version
 ```
 
-<h2 align="center">Configuration</h2>
+<h2 id="settings">Settings</h2>
 
 The tool reads its settings from `.env`. Unknown and duplicate keys are rejected.
 [`.env.example`](.env.example) lists all supported settings.
 
-<h3 align="center">Wallet and transaction settings</h3>
+<details open>
+<summary><picture>
+  <source media="(prefers-color-scheme: dark) and (max-width: 600px)" srcset="assets/readme/open-wallet-settings-dark-phone.svg">
+  <source media="(max-width: 600px)" srcset="assets/readme/open-wallet-settings-phone.svg">
+  <source media="(prefers-color-scheme: dark)" srcset="assets/readme/open-wallet-settings-dark.svg">
+  <img src="assets/readme/open-wallet-settings.svg" alt="Wallet and transactions: 10 settings" width="94%" align="absmiddle">
+</picture></summary>
 
 | Setting | Default | Description |
 | --- | --- | --- |
@@ -385,7 +467,15 @@ Automatic fees apply a 1.25× multiplier for an active phase and 2.5× for a sch
 phase. Remove or comment out both manual fee settings when automatic fees are
 enabled. For manual fees, set `FEE_AUTOMATIC=false` and supply both fee values.
 
-<h3 align="center">OpenSea request settings</h3>
+</details>
+
+<details>
+<summary><picture>
+  <source media="(prefers-color-scheme: dark) and (max-width: 600px)" srcset="assets/readme/open-opensea-settings-dark-phone.svg">
+  <source media="(max-width: 600px)" srcset="assets/readme/open-opensea-settings-phone.svg">
+  <source media="(prefers-color-scheme: dark)" srcset="assets/readme/open-opensea-settings-dark.svg">
+  <img src="assets/readme/open-opensea-settings.svg" alt="OpenSea requests: 6 settings" width="94%" align="absmiddle">
+</picture></summary>
 
 | Setting | Default | Description |
 | --- | --- | --- |
@@ -400,3 +490,5 @@ enabled. For manual fees, set `FEE_AUTOMATIC=false` and supply both fee values.
 and public settings recovery. Scheduled recovery uses its time window instead of
 the attempt limit. Final wallet refresh and endpoint warm-up have separate retry
 policies; these settings do not control how a transaction is sent.
+
+</details>

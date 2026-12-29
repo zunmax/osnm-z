@@ -324,69 +324,40 @@ does not estimate gas during submission.
 
 <h2 align="center">Usage</h2>
 
-These commands work in Windows PowerShell 5.1, PowerShell 7, Command Prompt,
-Linux Bash, and macOS Zsh or Bash. Run them from the `osnm-z` directory.
-`uv run` uses the project's environment; manual activation is not required.
+Run these commands from the `osnm-z` directory. They are the same in every terminal.
 
-Check configuration, wallet signer loading, and RPC readiness:
+Check your settings, wallet key, and RPC without sending a transaction:
 
 ```console
 uv run --frozen osnm-z doctor
 ```
 
-`doctor` does not submit a transaction. OpenSea wallet authentication and collection
-eligibility are checked during mint setup.
-
-Start an interactive mint:
+Start a mint:
 
 ```console
 uv run --frozen osnm-z mint
 ```
 
 1. Enter an OpenSea collection slug, collection or mint URL, or NFT contract address.
-2. Choose one eligible phase using its displayed option number. If the collection
-   has only one phase and it is selectable, the tool selects it automatically.
-   `ineligible` is OpenSea's answer for your wallet. `eligibility unknown` means the
-   check did not complete; read the warning above the list and run the command again.
+2. Choose a phase by its number. A single selectable phase is chosen automatically.
+   `eligibility unknown` means the check did not complete; run the command again.
 3. Enter the quantity, or press Enter for one NFT.
-4. Keep the tool running while it prepares, waits for the selected phase if needed,
-   submits, and checks the transaction receipt.
+4. Keep the tool running. It counts down to the opening, mints, and checks the receipt.
 
-During scheduled waits, the terminal shows a live `Mint starts in 1h 23m 45s`
-countdown to the selected phase's start. Preparation and early requests can finish
-their waits before it reaches zero. Redirected logs record the remaining time once
-per wait instead of printing repeated countdown updates.
+Before you mint:
 
-For a scheduled allowlist phase, the tool makes its last RPC connection check 2 seconds
-before opening and first asks OpenSea for mint data 1 second before opening. It sends three
-more requests up to the opening, uses the first valid answer, and otherwise retries every
-`OPENSEA_RETRY_INTERVAL_MS`. OpenSea allows five of these requests, then one more every
-four seconds; when it asks the tool to wait, retries wait exactly that long. For five
-seconds after opening, "not eligible" answers are also retried, because OpenSea can
-still be answering for the previous phase.
+- Keep your system clock synchronized and allow outgoing UDP port 123. The tool uses
+  internet time and warns you if it must follow your computer's clock instead.
+- Do not send other transactions from the same wallet while minting.
+- Check the mint price that the tool shows. It sends nothing if the final price is higher,
+  and warns you if OpenSea supplies no price to compare.
+- If the result is unconfirmed, check the printed transaction hash before running the tool
+  again, because a new run signs a new transaction.
 
-The tool shows the mint price during preparation. It sends nothing if the final price
-is higher than the price OpenSea showed. This check makes no network request. If OpenSea
-supplies no price, the tool warns you and cannot make this check.
-
-If the RPC does not confirm the send, the tool sends the same signed transaction up to
-four more times. All copies have one hash and one nonce, so it can mint only once.
-
-The tool uses internet time (UDP port 123), and warns you if it must follow your computer's
-clock instead. Keep your system clock synchronized and avoid other transactions from the same
-wallet while minting.
-If the result is uncertain or unconfirmed, check the printed transaction hash before
-running the tool again, because a new run signs a new transaction.
-
-Show command help:
+Show help or the version:
 
 ```console
 uv run --frozen osnm-z --help
-```
-
-Show version information:
-
-```console
 uv run --frozen osnm-z --version
 ```
 

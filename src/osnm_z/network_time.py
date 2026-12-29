@@ -7,7 +7,6 @@ import math
 import secrets
 import socket
 import struct
-import sys
 import time
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -16,6 +15,7 @@ from . import logging
 from .scheduling import (
     NANOSECONDS_PER_MILLISECOND,
     NANOSECONDS_PER_SECOND,
+    counter_ns,
     is_network_utc,
     set_utc_reference,
     utc_now_ns,
@@ -43,16 +43,16 @@ _SECONDS_FROM_1900_TO_1970 = 2_208_988_800
 
 @dataclass(frozen=True, slots=True)
 class ClockSample:
-    """UTC minus `time.perf_counter_ns`, with the largest error the reply allows."""
+    """UTC minus `counter_ns`, with the largest error the reply allows."""
 
     utc_minus_counter_ns: int
     error_ns: int
 
 
-_attempted_at = -math.inf
+_attempted_at_counter_ns = -math.inf
 _accepted_sample: ClockSample | None = None
 _accepted_at_counter_ns = 0
-_system_lead_ns = 0
+_system_minus_perf_counter_ns = 0
 
 
 class _NtpExchange(asyncio.DatagramProtocol):
@@ -66,11 +66,11 @@ class _NtpExchange(asyncio.DatagramProtocol):
     def connection_made(self, transport: asyncio.BaseTransport) -> None:
         assert isinstance(transport, asyncio.DatagramTransport)
         request = _NTP_REQUEST.pack(_NTP_CLIENT_HEADER, self._nonce)
-        self._sent_at_ns = time.perf_counter_ns()
+        self._sent_at_ns = counter_ns()
         transport.sendto(request)
 
     def datagram_received(self, data: bytes, _addr: object) -> None:
-        received_at_ns = time.perf_counter_ns()
+        received_at_ns = counter_ns()
         sample = decode_ntp_response(data, self._nonce, self._sent_at_ns, received_at_ns)
         if sample is not None and not self._result.done():
             self._result.set_result(sample)
@@ -154,22 +154,16 @@ async def _query_server(host: str) -> ClockSample | None:
         return None
 
 
-def _uptime_seconds() -> float:
-    """Return monotonic time that keeps counting while the computer sleeps."""
-    # On Linux and macOS, `time.monotonic` stops during sleep.
-    if sys.platform == "linux":
-        return time.clock_gettime(time.CLOCK_BOOTTIME)
-    elif sys.platform == "darwin":
-        return time.clock_gettime(time.CLOCK_MONOTONIC)
-    else:
-        return time.monotonic()
+def _is_read_due(interval_seconds: int) -> bool:
+    """Return whether the last attempt to read network time is at least this old."""
+    return counter_ns() - _attempted_at_counter_ns >= interval_seconds * NANOSECONDS_PER_SECOND
 
 
 def _is_accepted_sample_better(sample: ClockSample) -> bool:
     """Return whether the clock in use agrees with this sample and is more precise."""
     if _accepted_sample is None:
         return False
-    elapsed_ns = time.perf_counter_ns() - _accepted_at_counter_ns
+    elapsed_ns = counter_ns() - _accepted_at_counter_ns
     accepted_error_ns = (
         _accepted_sample.error_ns + elapsed_ns * COUNTER_DRIFT_PARTS_PER_MILLION // 1_000_000
     )
@@ -180,17 +174,18 @@ def _is_accepted_sample_better(sample: ClockSample) -> bool:
 
 
 async def _synchronize() -> bool:
-    global _accepted_at_counter_ns, _accepted_sample, _attempted_at, _system_lead_ns
-    _attempted_at = _uptime_seconds()
+    global _accepted_at_counter_ns, _accepted_sample
+    global _attempted_at_counter_ns, _system_minus_perf_counter_ns
+    _attempted_at_counter_ns = counter_ns()
     answers = await asyncio.gather(*(_query_server(host) for host in NTP_SERVERS))
     sample = select_agreed_sample([answer for answer in answers if answer is not None])
     if sample is None:
         return False
     if not _is_accepted_sample_better(sample):
         _accepted_sample = sample
-        _accepted_at_counter_ns = time.perf_counter_ns()
+        _accepted_at_counter_ns = counter_ns()
         set_utc_reference(sample.utc_minus_counter_ns)
-    _system_lead_ns = time.time_ns() - utc_now_ns()
+    _system_minus_perf_counter_ns = time.time_ns() - time.perf_counter_ns()
     return True
 
 
@@ -208,22 +203,24 @@ async def synchronize_utc() -> None:
 
 async def refresh_utc() -> None:
     """Read network time again unless the last attempt was less than a minute ago."""
-    if _uptime_seconds() - _attempted_at >= MINIMUM_QUERY_INTERVAL_SECONDS:
+    if _is_read_due(MINIMUM_QUERY_INTERVAL_SECONDS):
         await _synchronize()
 
 
-async def _keep_synchronized() -> None:
-    """Read network time again regularly, and soon after the system clock moves against it.
+async def _keep_synchronized(read_lock: asyncio.Lock) -> None:
+    """Read network time again regularly, and soon after a sleep or a system clock change.
 
-    The performance counter can stop while a computer sleeps, which looks like such a move.
+    `time.perf_counter_ns` can stop during sleep, so the system clock then moves against it.
+    `counter_ns` would hide that sleep, whose length the computer may measure inexactly.
     """
     while True:
         await asyncio.sleep(SYSTEM_CLOCK_CHECK_INTERVAL_SECONDS)
-        changed_ns = abs(time.time_ns() - utc_now_ns() - _system_lead_ns)
+        changed_ns = abs(time.time_ns() - time.perf_counter_ns() - _system_minus_perf_counter_ns)
         is_urgent = changed_ns >= SYSTEM_CLOCK_CHANGE_NS or not is_network_utc()
         interval = MINIMUM_QUERY_INTERVAL_SECONDS if is_urgent else RESYNCHRONIZE_INTERVAL_SECONDS
-        if _uptime_seconds() - _attempted_at >= interval:
-            await _synchronize()
+        if _is_read_due(interval):
+            async with read_lock:
+                await _synchronize()
 
 
 async def wait_until_utc_synchronized(target_utc_ns: int) -> None:
@@ -233,9 +230,13 @@ async def wait_until_utc_synchronized(target_utc_ns: int) -> None:
     """
     if utc_now_ns() >= target_utc_ns:
         return
-    task = asyncio.create_task(_keep_synchronized())
+    read_lock = asyncio.Lock()
+    task = asyncio.create_task(_keep_synchronized(read_lock))
     try:
         await wait_until_utc_ns(target_utc_ns)
+        # A cancelled read still counts as an attempt, so `refresh_utc` would not read again.
+        async with read_lock:
+            task.cancel()
     finally:
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)

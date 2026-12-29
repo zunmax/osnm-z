@@ -13,7 +13,7 @@ from . import logging
 from .chain import ChainGateway
 from .config import ChainConfig
 from .domain import UINT256_MAX, ZERO_ADDRESS
-from .opensea import WalletOpenSeaClient
+from .opensea import OPENSEA_REQUEST_TIMEOUT_FRACTION, WalletOpenSeaClient
 from .opensea_protocol import (
     CollectionMetadata,
     MintTransactionAction,
@@ -163,7 +163,7 @@ def decode_address_array(encoded: bytes, label: str) -> tuple[str, ...]:
 
 def decode_public_drop(encoded: bytes) -> PublicDropConfig:
     if len(encoded) != 6 * 32:
-        raise PublicMintError("SeaDrop returned invalid public drop data")
+        raise ChainError("SeaDrop returned invalid public drop data")
     values = (
         _decode_uint_word(encoded, 0, 80),
         _decode_uint_word(encoded, 1, 48),
@@ -186,7 +186,7 @@ def decode_public_drop(encoded: bytes) -> PublicDropConfig:
 
 def decode_public_mint_stats(encoded: bytes) -> PublicMintStats:
     if len(encoded) != 3 * 32:
-        raise PublicMintError("NFT contract returned invalid mint stats")
+        raise ChainError("NFT contract returned invalid mint stats")
     return PublicMintStats(
         _decode_uint_word(encoded, 0, 256),
         _decode_uint_word(encoded, 1, 256),
@@ -273,7 +273,9 @@ async def _resolve_public_mint_data(
                 gateway, chain, target, nft_argument, additional_calls, timeout_seconds
             )
             _ensure_drop_not_ended(config)
-        except PublicMintError:
+        except BatchReadError:
+            raise
+        except (ChainError, PublicMintError):
             # Only the first error describes the discovered contract, and it can be temporary.
             raise error from None
     _ensure_drop_not_ended(config)
@@ -352,11 +354,15 @@ async def _discover_seadrop_address_once(
     chain: ChainConfig,
     collection: CollectionMetadata,
 ) -> str:
-    transaction_hashes = await client.config_change_transaction_hashes(collection.slug)
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + SEADROP_DISCOVERY_TIMEOUT_SECONDS
+    transaction_hashes = await client.config_change_transaction_hashes(
+        collection.slug, SEADROP_DISCOVERY_TIMEOUT_SECONDS * OPENSEA_REQUEST_TIMEOUT_FRACTION
+    )
     if not transaction_hashes:
         raise PublicMintError("OpenSea configuration history contains no transaction hashes")
     nft_topic = bytes.fromhex(collection.address[2:]).rjust(32, b"\0")
-    receipts = await gateway.transaction_receipts(chain, transaction_hashes)
+    receipts = await gateway.transaction_receipts(chain, transaction_hashes, deadline - loop.time())
     first_error: ChainError | None = None
     for receipt in receipts:
         if isinstance(receipt, ChainError):

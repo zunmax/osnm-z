@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import ctypes
 import os
+import shutil
 import sys
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager, suppress
@@ -13,6 +14,7 @@ from . import logging
 
 _ES_CONTINUOUS = 0x8000_0000
 _ES_SYSTEM_REQUIRED = 0x0000_0001
+_ES_DISPLAY_REQUIRED = 0x0000_0002
 
 
 @asynccontextmanager
@@ -23,7 +25,9 @@ async def keep_awake() -> AsyncIterator[None]:
         set_state = ctypes.windll.kernel32.SetThreadExecutionState
         set_state.argtypes = [ctypes.c_uint32]
         set_state.restype = ctypes.c_uint32
-        if not set_state(_ES_CONTINUOUS | _ES_SYSTEM_REQUIRED):
+        # On battery, Modern Standby ends a system request 5 minutes after the sleep timeout.
+        # It starts only with the screen off, so the display request prevents it.
+        if not set_state(_ES_CONTINUOUS | _ES_SYSTEM_REQUIRED | _ES_DISPLAY_REQUIRED):
             _warn_sleep_possible()
         try:
             yield
@@ -55,6 +59,12 @@ async def _start_helper() -> asyncio.subprocess.Process:
     else:
         # `cat` runs until the pipe from this process closes.
         command = ["systemd-inhibit", "--what=idle:sleep", "--who=osnm-z", "--why=NFT mint", "cat"]
+        # GNOME's automatic suspend checks only its own session's inhibitors, and systemd before
+        # 257 ignores a lock held by the user who asks for the suspend.
+        gnome_inhibit = shutil.which("gnome-session-inhibit")
+        if gnome_inhibit and "GNOME" in os.environ.get("XDG_CURRENT_DESKTOP", ""):
+            gnome_options = ["--inhibit", "suspend", "--app-id", "osnm-z", "--reason", "NFT mint"]
+            command = [gnome_inhibit, *gnome_options, *command]
     return await asyncio.create_subprocess_exec(
         *command,
         stdin=asyncio.subprocess.PIPE,

@@ -7,6 +7,7 @@ import math
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
+from http.cookiejar import CookieJar
 from typing import Any
 from urllib.parse import urljoin, urlsplit
 
@@ -55,6 +56,9 @@ GRAPHQL_RESPONSE_LIMIT = 2 * 1024 * 1024
 RETRY_AFTER_LIMIT_SECONDS = 10.0
 # HTTPX must time out first: canceling a request leaves a silent HTTP/2 connection in use.
 ACTION_TIMEOUT_MARGIN_SECONDS = 0.1
+OPENSEA_REQUEST_TIMEOUT_FRACTION = 0.9
+# OpenSea allows five mint-data requests, then one more every four seconds.
+PRIVATE_REQUEST_BURST = 5
 COLLECTION_QUERY = """
 query MintCollectionMetadata($slug: String!) {
   collectionBySlug(slug: $slug) {
@@ -192,6 +196,8 @@ class WalletOpenSeaClient:
         "_clock_lead_range",
         "_eligibility_timeout",
         "_graphql_url",
+        "_mint_data_clients",
+        "_mint_data_requests",
         "_retry_interval_ms",
         "_site_url",
         "fastest_round_trip_ns",
@@ -199,19 +205,31 @@ class WalletOpenSeaClient:
 
     def __init__(self, config: OpenSeaConfig) -> None:
         try:
-            self._client = httpx.AsyncClient(
-                timeout=config.request_timeout_ms / 1000,
-                limits=httpx.Limits(
-                    max_connections=4,
-                    max_keepalive_connections=4,
-                    keepalive_expiry=HTTP_KEEPALIVE_EXPIRY_SECONDS,
-                ),
-                follow_redirects=False,
-                http2=True,
-                headers={"user-agent": f"osnm-z/{__version__}"},
+            cookies = CookieJar()
+            ssl_context = httpx.create_ssl_context()
+            # httpcore can leave an answer unread while earlier requests on the same HTTP/2
+            # connection still wait, so overlapping mint-data requests use separate connections.
+            self._mint_data_clients = tuple(
+                httpx.AsyncClient(
+                    verify=ssl_context,
+                    cookies=cookies,
+                    timeout=config.request_timeout_ms / 1000,
+                    limits=httpx.Limits(
+                        max_connections=4,
+                        max_keepalive_connections=4,
+                        keepalive_expiry=HTTP_KEEPALIVE_EXPIRY_SECONDS,
+                    ),
+                    follow_redirects=False,
+                    http2=True,
+                    headers={"user-agent": f"osnm-z/{__version__}"},
+                )
+                for _ in range(PRIVATE_REQUEST_BURST)
             )
         except (TypeError, ValueError) as error:
             raise ProtocolError(ErrorKind.CLIENT) from error
+        # The first client also carries every other request, so its connection is already open.
+        self._client = self._mint_data_clients[0]
+        self._mint_data_requests = [0] * len(self._mint_data_clients)
         self._site_url = SITE_URL
         self._graphql_url = GRAPHQL_URL
         self._app_id = APP_ID
@@ -231,7 +249,7 @@ class WalletOpenSeaClient:
         await self.aclose()
 
     async def aclose(self) -> None:
-        await self._client.aclose()
+        await asyncio.gather(*(client.aclose() for client in self._mint_data_clients))
 
     def __repr__(self) -> str:
         return (
@@ -248,7 +266,9 @@ class WalletOpenSeaClient:
             lambda: self._collection_metadata_once(slug, request_timeout_seconds),
         )
 
-    async def config_change_transaction_hashes(self, slug: str) -> tuple[str, ...]:
+    async def config_change_transaction_hashes(
+        self, slug: str, request_timeout_seconds: float
+    ) -> tuple[str, ...]:
         """Return newest-first transaction hashes from OpenSea's drop history."""
         validate_slug(slug)
         data = await self._graphql(
@@ -256,6 +276,7 @@ class WalletOpenSeaClient:
             DROP_CONFIG_CHANGES_QUERY,
             {"collectionSlug": slug, "limit": DROP_CONFIG_CHANGE_LIMIT, "after": None},
             slug,
+            request_timeout_seconds,
         )
         return decode_config_change_transaction_hashes(data)
 
@@ -414,14 +435,24 @@ class WalletOpenSeaClient:
             raise ProtocolError(ErrorKind.TRANSPORT) from error
 
     async def warm_mint_data_connection(self, slug: str, request_timeout_seconds: float) -> None:
-        """Contact the GraphQL origin once without requesting wallet or mint data."""
-        await self._graphql(
-            "MintConnectionPreparation",
-            "query MintConnectionPreparation { __typename }",
-            {},
-            slug,
-            request_timeout_seconds,
+        """Open every mint-data connection without requesting wallet or mint data."""
+        results = await asyncio.gather(
+            *(
+                self._graphql(
+                    "MintConnectionPreparation",
+                    "query MintConnectionPreparation { __typename }",
+                    {},
+                    slug,
+                    request_timeout_seconds,
+                    client,
+                )
+                for client in self._mint_data_clients
+            ),
+            return_exceptions=True,
         )
+        for result in results:
+            if isinstance(result, BaseException):
+                raise result
 
     async def _mint_action(
         self,
@@ -454,13 +485,19 @@ class WalletOpenSeaClient:
             ],
             "recipient": None,
         }
-        data = await self._graphql(
-            "MintActionTimelineQuery",
-            MINT_ACTION_QUERY,
-            variables,
-            collection.slug,
-            self._action_timeout,
-        )
+        least_busy = self._mint_data_requests.index(min(self._mint_data_requests))
+        self._mint_data_requests[least_busy] += 1
+        try:
+            data = await self._graphql(
+                "MintActionTimelineQuery",
+                MINT_ACTION_QUERY,
+                variables,
+                collection.slug,
+                self._action_timeout,
+                self._mint_data_clients[least_busy],
+            )
+        finally:
+            self._mint_data_requests[least_busy] -= 1
         return decode_mint_action(data)
 
     async def _request_nonce(self, referer: str, request_timeout: float | None) -> str:
@@ -488,6 +525,7 @@ class WalletOpenSeaClient:
         variables: dict[str, object],
         slug: str,
         request_timeout: float | None = None,
+        client: httpx.AsyncClient | None = None,
     ) -> Any:
         referer = self._collection_url(slug)
         headers = {
@@ -505,6 +543,7 @@ class WalletOpenSeaClient:
                 "variables": variables,
             },
             request_timeout=request_timeout,
+            client=client,
         )
         try:
             return graphql_data(await self._read_graphql_envelope(response))
@@ -532,21 +571,24 @@ class WalletOpenSeaClient:
         headers: dict[str, str],
         body: dict[str, object] | None = None,
         request_timeout: float | None = None,
+        client: httpx.AsyncClient | None = None,
     ) -> httpx.Response:
+        client = client or self._client
         request_headers = (
             headers if body is None else {**headers, "content-type": "application/json"}
         )
         try:
-            request = self._client.build_request(
+            request = client.build_request(
                 "POST",
                 url,
                 headers=request_headers,
                 content=None if body is None else encode_json(body),
-                timeout=self._client.timeout if request_timeout is None else request_timeout,
+                timeout=client.timeout if request_timeout is None else request_timeout,
             )
             sent_at_ns = utc_now_ns()
-            response = await self._client.send(request, stream=True)
-        except httpx.HTTPError as error:
+            response = await client.send(request, stream=True)
+        # HTTPX does not convert a TLS error on an open connection, which is an OSError.
+        except (httpx.HTTPError, OSError) as error:
             raise ProtocolError(ErrorKind.TRANSPORT) from error
         received_at_ns = utc_now_ns()
         if url == self._graphql_url:
@@ -634,8 +676,8 @@ async def _read_limited_body(response: httpx.Response, limit: int) -> bytes:
             body.extend(chunk)
     except httpx.HTTPError as error:
         raise _BodyReadError from error
-    except h2.exceptions.ProtocolError as error:
-        # HTTPX does not convert the error of a connection that the server closes mid-body.
+    except (h2.exceptions.ProtocolError, OSError) as error:
+        # HTTPX does not convert a TLS error or a connection that the server closes mid-body.
         raise _BodyReadError from httpx.RemoteProtocolError(str(error))
     return bytes(body)
 

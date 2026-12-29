@@ -15,8 +15,19 @@ _FINAL_YIELD_WINDOW_NS = 20_000_000 if sys.platform == "win32" else 0
 _utc_minus_counter_ns: int | None = None
 
 
+def counter_ns() -> int:
+    """Return a steady counter that keeps counting while the computer sleeps."""
+    # On Linux and macOS, `time.perf_counter_ns` stops during sleep.
+    if sys.platform == "linux":
+        return time.clock_gettime_ns(time.CLOCK_BOOTTIME)
+    elif sys.platform == "darwin":
+        return time.clock_gettime_ns(time.CLOCK_MONOTONIC_RAW)
+    else:
+        return time.perf_counter_ns()
+
+
 def set_utc_reference(utc_minus_counter_ns: int) -> None:
-    """Follow network UTC, given as its difference from `time.perf_counter_ns`."""
+    """Follow network UTC, given as its difference from `counter_ns`."""
     global _utc_minus_counter_ns
     _utc_minus_counter_ns = utc_minus_counter_ns
 
@@ -28,11 +39,11 @@ def is_network_utc() -> bool:
 def utc_now_ns() -> int:
     """Return network UTC, or the system clock until network time has been read.
 
-    Network UTC advances with the performance counter, so changing the system clock cannot move it.
+    Network UTC advances with `counter_ns`, so changing the system clock cannot move it.
     """
     if _utc_minus_counter_ns is None:
         return time.time_ns()
-    return time.perf_counter_ns() + _utc_minus_counter_ns
+    return counter_ns() + _utc_minus_counter_ns
 
 
 def validate_utc_timestamp_ns(utc_timestamp_ns: int) -> int:

@@ -26,8 +26,6 @@ PRIVATE_REAUTHENTICATION_LEAD_SECONDS = 20
 PRIVATE_CONNECTION_PREPARATION_LEAD_SECONDS = 10
 PRIVATE_CONNECTION_PREPARATION_TIMEOUT_SECONDS = 3.0
 PRIVATE_CALLDATA_LEAD_MS = 1_000
-# OpenSea allows five mint-data requests, then one more every four seconds.
-PRIVATE_REQUEST_BURST = 5
 PRIVATE_PREOPEN_RETRY_INTERVAL_MS = 500
 PRIVATE_RATE_LIMIT_REFILL_SECONDS = 4.0
 # The newest request may stay unanswered this long before the next one of the burst is sent.
@@ -36,11 +34,15 @@ PRIVATE_UNANSWERED_REQUEST_SECONDS = 1
 PRIVATE_OPENING_MARGIN_MS = 75
 # OpenSea can keep answering for the previous stage shortly after the next one starts.
 PRIVATE_STAGE_SWITCH_GRACE_SECONDS = 5
+# Failed requests repeat for at least this long, even after the configured number of attempts.
+PRIVATE_MINIMUM_RETRY_SECONDS = 60
 PRIVATE_RETRY_AFTER_MARGIN_SECONDS = 0.03
 PRIVATE_LAUNCH_REAUTHENTICATION_TIMEOUT_SECONDS = 3.0
-# A silent connection is replaced only when a request timeout ends before the limit around it.
-OPENSEA_REQUEST_TIMEOUT_FRACTION = 0.9
 SUBMISSION_RPC_REWARM_TIMEOUT_SECONDS = 1.0
+# Without an answer in this time, the final RPC check also tries a new connection.
+SUBMISSION_CONNECTION_ANSWER_SECONDS = 0.5
+# A public mint needs nothing else before its broadcast, so its RPC check may run until here.
+PUBLIC_CONNECTION_CHECK_END_MS = 250
 NONCE_REFRESH_LEAD_SECONDS = 10
 NONCE_CUTOFF_LEAD_SECONDS = 2
 NONCE_RECOVERY_WINDOW_SECONDS = NONCE_REFRESH_LEAD_SECONDS - NONCE_CUTOFF_LEAD_SECONDS
@@ -155,6 +157,23 @@ async def rewarm_submission_endpoint(
         return
     try:
         await gateway.warm_submission_endpoint(chain, timeout_seconds=timeout_seconds)
+    except ChainError as error:
+        logging.warn(f"Final RPC check failed; submission will still use this endpoint: {error}")
+
+
+async def verify_submission_connection(
+    gateway: ChainGateway, chain: ChainConfig, *, deadline_ns: int
+) -> None:
+    """Check the RPC connection for the send, while no other request runs."""
+    remaining_seconds = (deadline_ns - utc_now_ns()) / NANOSECONDS_PER_SECOND
+    if remaining_seconds <= 0:
+        return
+    try:
+        await gateway.verify_submission_connection(
+            chain,
+            answer_seconds=SUBMISSION_CONNECTION_ANSWER_SECONDS,
+            timeout_seconds=remaining_seconds,
+        )
     except ChainError as error:
         logging.warn(f"Final RPC check failed; submission will still use this endpoint: {error}")
 

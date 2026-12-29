@@ -9,6 +9,11 @@ from dataclasses import dataclass
 from . import logging
 from .domain import UINT256_MAX
 
+if sys.platform == "win32":
+    import msvcrt
+else:
+    import termios
+
 
 class TerminalError(RuntimeError):
     """Terminal interaction failed."""
@@ -60,7 +65,7 @@ def select_phase(options: list[PhaseOption]) -> int:
         return only
     logging.input_message("Choose one eligible phase number, or q to cancel.")
     while True:
-        value = _prompt("Phase: ")
+        value = _prompt("Phase: ", discard_earlier_keys=True)
         if value.lower() == "q":
             raise Cancelled
         selection = parse_phase_selection(value, options)
@@ -132,7 +137,7 @@ def _prompt_number(label: str, maximum: int | None) -> int:
     )
     logging.input_message(f"{instruction} (default: 1), or q to cancel.")
     while True:
-        value = _prompt(label)
+        value = _prompt(label, discard_earlier_keys=True)
         if value.lower() == "q":
             raise Cancelled
         if not value:
@@ -153,12 +158,14 @@ def _prompt_number(label: str, maximum: int | None) -> int:
         logging.warn(f"{instruction}.")
 
 
-def _prompt(label: str) -> str:
+def _prompt(label: str, *, discard_earlier_keys: bool = False) -> str:
     # On POSIX, input() resumes after Ctrl+C unless the handler raises, and asyncio's does not.
     if sys.platform != "win32":
         previous_handler = signal.signal(signal.SIGINT, signal.default_int_handler)
     try:
         logging.flush()
+        if discard_earlier_keys and sys.stdin.isatty():
+            _discard_typed_keys()
         return input(logging.styled(label, logging.Style.GREEN_BOLD)).strip()
     except (EOFError, KeyboardInterrupt) as error:
         raise Cancelled from error
@@ -167,3 +174,12 @@ def _prompt(label: str) -> str:
             signal.signal(signal.SIGINT, previous_handler)
         if not sys.stdout.isatty():
             logging.write()
+
+
+def _discard_typed_keys() -> None:
+    """Drop keys the terminal still holds, such as an Enter pressed before the question appeared."""
+    if sys.platform == "win32":
+        while msvcrt.kbhit():
+            msvcrt.getwch()
+    else:
+        termios.tcflush(sys.stdin, termios.TCIFLUSH)

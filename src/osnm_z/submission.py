@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import time
 from dataclasses import dataclass
 
@@ -111,6 +112,15 @@ async def submit_prepared_mint(
     if submission.disposition is SubmissionDisposition.ACKNOWLEDGED:
         logging.info(f"Transaction accepted by RPC: {transaction_hash}.")
     logging.section("Receipt tracking")
+    repeated_send = (
+        asyncio.create_task(
+            context.gateway.repeat_unconfirmed_transaction(
+                context.chain, prepared.signed, context.phase_ends_at
+            )
+        )
+        if submission.disposition is SubmissionDisposition.POSSIBLY_SUBMITTED
+        else None
+    )
     try:
         receipt = await logging.animate(
             "Waiting for transaction receipt",
@@ -124,9 +134,13 @@ async def submit_prepared_mint(
         logging.section("Mint result")
         logging.warn(f"Could not check confirmation for {transaction_hash}: {error}")
         return TransactionExecutionResult(submission, None)
+    finally:
+        if repeated_send is not None:
+            repeated_send.cancel()
+            await asyncio.gather(repeated_send, return_exceptions=True)
     logging.section("Mint result")
     if receipt is None:
-        logging.warn(f"Unconfirmed; not resent: {transaction_hash}")
+        logging.warn(f"No receipt within the tracking time: {transaction_hash}")
         return TransactionExecutionResult(submission, None)
     finalize_mined_receipt(receipt, context)
     return TransactionExecutionResult(submission, receipt)

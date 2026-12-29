@@ -6,13 +6,18 @@ from .errors import MintError
 from .opensea_protocol import MintTransactionAction
 
 OPENSEA_SEADROP_ADDRESS = to_checksum_address("0x00005EA00Ac477B1030CE78506496e8C2dE24bf5")
+# Some networks have the same SeaDrop V1 contract at the second address.
+SEADROP_V1_ADDRESSES = (
+    OPENSEA_SEADROP_ADDRESS,
+    to_checksum_address("0x00005ea12886e54be34e2cc57d095c25e492f8ca"),
+)
 ERC721_PUBLIC_MINT_SELECTOR = bytes.fromhex("161ac21f")
 _PRIVATE_MINT_SELECTORS = (bytes.fromhex("4b61cd6f"), bytes.fromhex("4300a4e6"))
 
 
 def mint_action_stage_index(action: MintTransactionAction) -> int:
-    """Read only the stage identity from a supported canonical SeaDrop call."""
-    if action.target != OPENSEA_SEADROP_ADDRESS:
+    """Read only the stage identity from a supported SeaDrop V1 call."""
+    if action.target not in SEADROP_V1_ADDRESSES:
         raise MintError("OpenSea returned an unsupported mint contract; cannot identify its stage")
     calldata = action.calldata
     selector = calldata[:4]

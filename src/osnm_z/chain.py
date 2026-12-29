@@ -42,6 +42,7 @@ from .rpc_protocol import (
     validate_contract_calls,
     validate_returned_transaction_hash,
 )
+from .scheduling import NANOSECONDS_PER_SECOND, utc_now_ns
 from .transaction import SignedTransaction
 
 RPC_RESPONSE_LIMIT = 1024 * 1024
@@ -54,6 +55,8 @@ SINGLE_RPC_WARMUP_TIMEOUT_SECONDS = (3.0, 4.0, 5.0, 6.0, 7.0)
 SUBMISSION_ATTEMPT_TIMEOUT_SECONDS = 3.0
 SUBMISSION_RETRY_DELAYS_SECONDS = (0.05, 0.2, 0.5, 1.0, 1.0, 2.0, 2.0, 3.0)
 SUBMISSION_RETRY_WINDOW_SECONDS = 10.0
+UNCONFIRMED_REPEAT_INTERVAL_SECONDS = 2.0
+RECEIPT_REQUEST_TIMEOUT_SECONDS = 3.0
 MULTICALL3_ADDRESS = to_checksum_address("0xcA11bde05977b3631167028862bE2a173976CA11")
 MULTICALL3_AGGREGATE3_SELECTOR = bytes.fromhex("82ad56cb")
 
@@ -79,10 +82,12 @@ class _MulticallUnavailable(ChainError):
 class ChainGateway:
     __slots__ = (
         "_client",
+        "_max_connections",
         "_multicall_available",
         "_read_limiter",
         "_request_timeout_seconds",
         "_rpc_batch_available",
+        "_ssl_context",
         "_submission_limiter",
     )
 
@@ -90,21 +95,14 @@ class ChainGateway:
         try:
             if max_connections <= 0 or timeout_seconds <= 0:
                 raise ValueError
-            self._client = httpx.AsyncClient(
-                timeout=timeout_seconds,
-                limits=httpx.Limits(
-                    max_connections=max_connections,
-                    max_keepalive_connections=max_connections,
-                    keepalive_expiry=HTTP_KEEPALIVE_EXPIRY_SECONDS,
-                ),
-                follow_redirects=False,
-                http2=True,
-            )
+            self._max_connections = max_connections
+            self._request_timeout_seconds = timeout_seconds
+            self._ssl_context = httpx.create_ssl_context()
+            self._client = self._new_client()
             self._multicall_available: dict[tuple[int, str], bool] = {}
             self._rpc_batch_available: dict[str, bool] = {}
             self._read_limiter = asyncio.Semaphore(max_connections)
             self._submission_limiter = asyncio.Semaphore(max_connections)
-            self._request_timeout_seconds = timeout_seconds
         except (TypeError, ValueError) as error:
             raise ChainError("cannot construct the RPC HTTP client") from error
 
@@ -117,12 +115,69 @@ class ChainGateway:
     async def aclose(self) -> None:
         await self._client.aclose()
 
+    async def verify_submission_connection(
+        self, config: ChainConfig, *, answer_seconds: float, timeout_seconds: float
+    ) -> None:
+        """Check the open connection, and move to a new one if that is the first to answer.
+
+        No other request may be running, because moving to a new connection ends it.
+        """
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout_seconds
+        open_client = self._client
+        # The open connection keeps its full time, because a request that times out closes it.
+        open_check = asyncio.create_task(
+            self.rewarm_submission_endpoint(config, timeout_seconds=timeout_seconds)
+        )
+        new_check: asyncio.Task[None] | None = None
+        try:
+            await asyncio.wait({open_check}, timeout=answer_seconds)
+            if _has_succeeded(open_check):
+                return
+            self._client = self._new_client()
+            new_check = asyncio.create_task(
+                self.warm_submission_endpoint(
+                    config, timeout_seconds=max(0.0, deadline - loop.time())
+                )
+            )
+            pending = {open_check, new_check}
+            while pending and not _has_succeeded(open_check) and not _has_succeeded(new_check):
+                _, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+            if not _has_succeeded(open_check):
+                new_check.result()
+        finally:
+            checks = [check for check in (open_check, new_check) if check is not None]
+            for check in checks:
+                check.cancel()
+            await asyncio.gather(*checks, return_exceptions=True)
+            if new_check is not None:
+                unused_client = open_client
+                if _has_succeeded(open_check) or not _has_succeeded(new_check):
+                    unused_client, self._client = self._client, open_client
+                await unused_client.aclose()
+
+    def _new_client(self) -> httpx.AsyncClient:
+        return httpx.AsyncClient(
+            # Building a TLS context takes about 0.1 seconds, so every client shares one.
+            verify=self._ssl_context,
+            timeout=self._request_timeout_seconds,
+            limits=httpx.Limits(
+                max_connections=self._max_connections,
+                max_keepalive_connections=self._max_connections,
+                keepalive_expiry=HTTP_KEEPALIVE_EXPIRY_SECONDS,
+            ),
+            follow_redirects=False,
+            http2=True,
+        )
+
     def __repr__(self) -> str:
         return "ChainGateway(...)"
 
-    async def prepare_chain(self, rpc_url: str) -> ChainConfig:
+    async def prepare_chain(
+        self, rpc_url: str, timeout_seconds: float | None = None
+    ) -> ChainConfig:
         """Resolve the chain served by RPC_URL before preparing a mint."""
-        value = await self._request(rpc_url, "eth_chainId", [])
+        value = await self._request(rpc_url, "eth_chainId", [], timeout_seconds=timeout_seconds)
         try:
             chain_id = parse_json_rpc_quantity(value, 64)
             if chain_id == 0:
@@ -320,19 +375,9 @@ class ChainGateway:
         try:
             for retry_delay in (*SUBMISSION_RETRY_DELAYS_SECONDS, None):
                 try:
-                    returned_hash = await self._request(
-                        config.rpc_url,
-                        "eth_sendRawTransaction",
-                        [f"0x{signed.raw.hex()}"],
-                        timeout_seconds=min(
-                            self._request_timeout_seconds, SUBMISSION_ATTEMPT_TIMEOUT_SECONDS
-                        ),
-                    )
-                    validate_returned_transaction_hash(returned_hash, signed)
+                    await self._send_raw_transaction_once(config, signed)
                     return signed.hash_hex
                 except ChainError as error:
-                    if is_already_known(error):
-                        return signed.hash_hex
                     disposition = failed_submission_disposition(error)
                     if disposition is SubmissionDisposition.REJECTED:
                         # An earlier uncertain attempt may already have delivered the transaction.
@@ -354,6 +399,44 @@ class ChainGateway:
         raise TransactionSubmissionError(
             str(first_uncertain_error), SubmissionDisposition.POSSIBLY_SUBMITTED
         ) from first_uncertain_error
+
+    async def repeat_unconfirmed_transaction(
+        self, config: ChainConfig, signed: SignedTransaction, phase_ends_at: int | None
+    ) -> None:
+        """Repeat an unconfirmed send until the RPC accepts or refuses it, or the phase ends."""
+        while True:
+            await asyncio.sleep(UNCONFIRMED_REPEAT_INTERVAL_SECONDS)
+            if phase_ends_at is not None and utc_now_ns() >= phase_ends_at * NANOSECONDS_PER_SECOND:
+                return
+            try:
+                await self._send_raw_transaction_once(config, signed)
+            except ChainError as error:
+                if (
+                    is_nonce_too_low(error)
+                    or failed_submission_disposition(error) is SubmissionDisposition.REJECTED
+                ):
+                    return
+            else:
+                logging.info(f"Transaction accepted by RPC: {signed.hash_hex}.")
+                return
+
+    async def _send_raw_transaction_once(
+        self, config: ChainConfig, signed: SignedTransaction
+    ) -> None:
+        """Send the transaction; an RPC that already has it counts as success."""
+        try:
+            returned_hash = await self._request(
+                config.rpc_url,
+                "eth_sendRawTransaction",
+                [f"0x{signed.raw.hex()}"],
+                timeout_seconds=min(
+                    self._request_timeout_seconds, SUBMISSION_ATTEMPT_TIMEOUT_SECONDS
+                ),
+            )
+            validate_returned_transaction_hash(returned_hash, signed)
+        except ChainError as error:
+            if not is_already_known(error):
+                raise
 
     async def transaction_receipts(
         self,
@@ -393,17 +476,9 @@ class ChainGateway:
         deadline = loop.time() + policy.timeout_seconds
         interval_seconds = max(policy.interval_ms, 50) / 1000
         received_response = False
+        request_timeout = min(self._request_timeout_seconds, RECEIPT_REQUEST_TIMEOUT_SECONDS)
         last_error: ChainError | None = None
         while True:
-            remaining = deadline - loop.time()
-            if remaining <= 0:
-                if not received_response and last_error is not None:
-                    raise last_error
-                return None
-            request_timeout = min(
-                remaining,
-                self._request_timeout_seconds,
-            )
             try:
                 async with asyncio.timeout(request_timeout):
                     receipts = await self.transaction_receipts(
@@ -412,9 +487,7 @@ class ChainGateway:
                         request_timeout,
                     )
             except TimeoutError:
-                last_error = ChainError(
-                    "receipt RPC exceeded the remaining receipt-tracking deadline"
-                )
+                last_error = ChainError("receipt request timed out")
                 receipts = ()
             for receipt in receipts:
                 if isinstance(receipt, ChainError):
@@ -428,6 +501,7 @@ class ChainGateway:
                 if not received_response and last_error is not None:
                     raise last_error
                 return None
+            # The wait ends at the deadline at the latest, and one more read always follows it.
             await asyncio.sleep(min(interval_seconds, remaining))
 
     async def _multicall3(
@@ -664,6 +738,10 @@ class ChainGateway:
         # httpcore passes h2 errors through unconverted while the response body is being read.
         except (httpx.HTTPError, h2.exceptions.ProtocolError, OSError) as error:
             raise ChainError("connection to the RPC endpoint failed") from error
+
+
+def _has_succeeded(task: asyncio.Task[None] | None) -> bool:
+    return task is not None and task.done() and not task.cancelled() and task.exception() is None
 
 
 def _is_submission_payload(payload: object) -> bool:

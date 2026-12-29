@@ -6,6 +6,7 @@ from contextlib import AsyncExitStack
 from pathlib import Path
 
 from . import logging, terminal
+from .action_retry import retry_committed_operation
 from .chain import ChainGateway
 from .concurrency import gather_fail_fast
 from .config import AppConfig, LoadedConfig
@@ -91,7 +92,16 @@ async def run_mint(config: AppConfig, signer: WalletSigner) -> None:
         client = await stack.enter_async_context(WalletOpenSeaClient(config.opensea))
         chain, _ = await logging.animate(
             "Preparing RPC endpoint and internet time",
-            gather_fail_fast(gateway.prepare_chain(config.rpc_url), synchronize_utc()),
+            gather_fail_fast(
+                retry_committed_operation(
+                    "RPC connection",
+                    lambda timeout: gateway.prepare_chain(config.rpc_url, timeout),
+                    None,
+                    config.opensea.attempts,
+                    config.opensea.retry_interval_ms,
+                ),
+                synchronize_utc(),
+            ),
         )
         logging.success(f"Connected to RPC chain {chain.chain_id}.")
         metadata = await logging.animate(

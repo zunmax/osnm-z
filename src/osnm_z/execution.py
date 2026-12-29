@@ -21,18 +21,19 @@ from .domain import PhaseWindow
 from .errors import MintError
 from .fee import configured_fee_estimate, initial_transaction_fees
 from .launch_timing import (
-    OPENSEA_REQUEST_TIMEOUT_FRACTION,
+    NONCE_RECOVERY_WINDOW_SECONDS,
     PRIVATE_CALLDATA_LEAD_MS,
     PRIVATE_CONNECTION_PREPARATION_LEAD_SECONDS,
     PRIVATE_CONNECTION_PREPARATION_TIMEOUT_SECONDS,
     PRIVATE_LAUNCH_REAUTHENTICATION_TIMEOUT_SECONDS,
     PRIVATE_MINIMUM_PREPARATION_SECONDS,
+    PRIVATE_MINIMUM_RETRY_SECONDS,
     PRIVATE_PREPARATION_LEAD_SECONDS,
     PRIVATE_RATE_LIMIT_REFILL_SECONDS,
     PRIVATE_REAUTHENTICATION_LEAD_SECONDS,
-    PRIVATE_REQUEST_BURST,
     PRIVATE_STAGE_SWITCH_GRACE_SECONDS,
     PRIVATE_UNANSWERED_REQUEST_SECONDS,
+    PUBLIC_CONNECTION_CHECK_END_MS,
     STAGE_TIME_CHECK_INTERVAL_SECONDS,
     STAGE_TIME_CHECK_TIMEOUT_SECONDS,
     STAGE_TIME_REQUEST_TIMEOUT_SECONDS,
@@ -45,9 +46,14 @@ from .launch_timing import (
     opening_request_times_ns,
     preparation_deadline,
     rewarm_submission_endpoint,
+    verify_submission_connection,
 )
 from .network_time import wait_until_utc_synchronized
-from .opensea import WalletOpenSeaClient
+from .opensea import (
+    OPENSEA_REQUEST_TIMEOUT_FRACTION,
+    PRIVATE_REQUEST_BURST,
+    WalletOpenSeaClient,
+)
 from .opensea_protocol import (
     CollectionMetadata,
     EligibilitySnapshot,
@@ -349,30 +355,51 @@ async def _run_mint_launch(context: MintExecutionContext) -> TransactionExecutio
         except ChainError as error:
             logging.warn(f"Balance check failed; using the earlier balance: {error}")
     mint_value = action.value if is_public else snapshot.expected_mint_value
-    ensure_single_wallet_funding(
-        context.config,
-        context.gas_limit,
-        mint_value,
-        inputs.fee_estimate,
-        balance,
-        scheduled=scheduled_launch,
-    )
+    try:
+        ensure_single_wallet_funding(
+            context.config,
+            context.gas_limit,
+            mint_value,
+            inputs.fee_estimate,
+            balance,
+            scheduled=scheduled_launch,
+        )
+    except MintError as error:
+        # These fees and this price can be hours old; the final refresh reads current ones.
+        if not has_refresh_window:
+            raise
+        logging.warn(f"{error}; checking again at the final wallet refresh.")
     if has_refresh_window:
         await logging.animate(
-            "Funding checked; waiting for the final wallet refresh",
+            "Waiting for the final wallet refresh",
             launch_clock.wait_until_lead_ns(max(0, launch_utc_ns - nonce_refresh_utc_ns)),
             countdown_utc_ns=launch_utc_ns,
+        )
+        now_ns = utc_now_ns()
+        # A computer that slept through the opening must not send without reading current data.
+        refresh_deadline_ns = (
+            nonce_cutoff_ns
+            if now_ns < launch_utc_ns
+            else now_ns + NONCE_RECOVERY_WINDOW_SECONDS * NANOSECONDS_PER_SECOND
         )
         try:
             refreshed_wallet, refreshed_public_data = await _refresh_launch_data(
                 context,
                 wallet,
                 public_context_result.config.end_time if is_public else None,
-                nonce_cutoff_ns,
+                refresh_deadline_ns,
             )
         except (ChainError, TimeoutError) as error:
             detail = str(error) or "request timed out"
             logging.warn(f"Final wallet refresh failed; minting with the earlier data: {detail}")
+            ensure_single_wallet_funding(
+                context.config,
+                context.gas_limit,
+                mint_value,
+                inputs.fee_estimate,
+                balance,
+                scheduled=True,
+            )
         else:
             balance = refreshed_wallet.balance
             inputs = refreshed_wallet.submission_inputs
@@ -422,11 +449,13 @@ async def _run_mint_launch(context: MintExecutionContext) -> TransactionExecutio
             launch_clock.wait_until_lead_ns(max(0, launch_utc_ns - nonce_cutoff_ns)),
             countdown_utc_ns=launch_utc_ns,
         )
-        await rewarm_submission_endpoint(
+        await verify_submission_connection(
             context.gateway,
             context.chain,
             deadline_ns=deadline_before(
-                broadcast_utc_ns, PRIVATE_CALLDATA_LEAD_MS * NANOSECONDS_PER_MILLISECOND
+                broadcast_utc_ns,
+                (PUBLIC_CONNECTION_CHECK_END_MS if is_public else PRIVATE_CALLDATA_LEAD_MS)
+                * NANOSECONDS_PER_MILLISECOND,
             ),
         )
     logging.section("Mint execution")
@@ -642,6 +671,9 @@ async def _first_selected_stage_action(
     stage_switch_ends_ns = (
         starts_at_ns + PRIVATE_STAGE_SWITCH_GRACE_SECONDS * NANOSECONDS_PER_SECOND
     )
+    retry_until_ns = (
+        max(utc_now_ns(), starts_at_ns) + PRIVATE_MINIMUM_RETRY_SECONDS * NANOSECONDS_PER_SECOND
+    )
     # Overlapping requests on a wrong clock could spend the request allowance before the opening.
     send_times_ns = (
         opening_request_times_ns(starts_at_ns, utc_now_ns(), context.client.fastest_round_trip_ns)
@@ -737,7 +769,7 @@ async def _first_selected_stage_action(
             or newest_send_ns < session_renewed_ns
             or (can_overtake_newest and utc_now_ns() >= unanswered_limit_ns)
         ):
-            if len(requests) < attempt_limit:
+            if len(requests) < attempt_limit or utc_now_ns() < retry_until_ns:
                 send_times_ns = [next_request_ns]
             elif all(request.done() for request in requests):
                 raise last_error

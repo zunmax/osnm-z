@@ -85,13 +85,13 @@ after that, start at step 3.
 > 7. Install Python 3.12 through uv:
 >
 >    ```powershell
->    uv python install 3.12
+>    uv python install cpython-3.12-windows-x86_64
 >    ```
 >
 > 8. Install everything the tool needs, in the exact versions it was made for:
 >
 >    ```powershell
->    uv sync --frozen --python 3.12
+>    uv sync --frozen --python cpython-3.12-windows-x86_64
 >    ```
 >
 > 9. Create your private configuration file, called `.env`:
@@ -158,13 +158,13 @@ after that, start at step 3.
 > 7. Install Python 3.12 through uv:
 >
 >    ```bat
->    uv python install 3.12
+>    uv python install cpython-3.12-windows-x86_64
 >    ```
 >
 > 8. Install everything the tool needs, in the exact versions it was made for:
 >
 >    ```bat
->    uv sync --frozen --python 3.12
+>    uv sync --frozen --python cpython-3.12-windows-x86_64
 >    ```
 >
 > 9. Create your private configuration file, called `.env`:
@@ -423,8 +423,8 @@ after that, start at step 3.
 > | Time to opening | What the tool does |
 > | ---: | --- |
 > | 60 seconds | Starts preparing an allowlist mint. A public mint is prepared as soon as you enter the quantity. |
-> | 45 seconds | Checks that the wallet can pay for the mint and gas. |
-> | 10 seconds | Reads the wallet state one last time. |
+> | 45 seconds | Checks that the wallet can pay for the mint and gas, and warns you if it cannot. |
+> | 10 seconds | Reads the wallet state one last time, and stops if the wallet still cannot pay. |
 > | 2 seconds | Checks the RPC connection. |
 > | 0 | Sends the mint. For an allowlist, it first gets the signed mint data from OpenSea. |
 >
@@ -486,12 +486,14 @@ after that, start at step 3.
 > | `OPENSEA_ACTION_REQUEST_TIMEOUT_MS` | `3000` | Mint action request timeout; 100–120000 ms. |
 > | `OPENSEA_ATTEMPTS` | `6` | Request attempt limit; clamped to 6–10. |
 > | `OPENSEA_RETRY_INTERVAL_MS` | `250` | Request retry interval; 50–30000 ms. |
-> | `OPENSEA_CALLDATA_ATTEMPTS` | `15` | Private mint calldata attempt limit; clamped to 15–1000 and subject to timing and phase-expiry limits. |
+> | `OPENSEA_CALLDATA_ATTEMPTS` | `15` | Private mint calldata attempt limit; clamped to 15–1000 and subject to timing and phase-expiry limits. It applies only after the first minute, so failed requests repeat for at least that long. |
 >
-> `OPENSEA_ATTEMPTS` and `OPENSEA_RETRY_INTERVAL_MS` also govern RPC wallet preparation
-> and public settings recovery. Scheduled recovery uses its time window instead of
-> the attempt limit. Final wallet refresh and endpoint warm-up have separate retry
-> policies; these settings do not control how a transaction is sent.
+> `OPENSEA_ATTEMPTS` and `OPENSEA_RETRY_INTERVAL_MS` also govern the first RPC connection,
+> RPC wallet preparation, and public settings recovery. Preparing a scheduled allowlist
+> mint and the last public settings check use a time window instead of the attempt limit.
+> The first preparation of a public mint always uses the attempt limit. Final wallet
+> refresh and endpoint warm-up have separate retry policies; these settings do not control
+> how a transaction is sent.
 >
 > **Help and version**
 >

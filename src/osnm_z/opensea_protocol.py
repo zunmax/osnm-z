@@ -494,7 +494,7 @@ def _decode_account_wallet(
     matching = [
         item
         for item in wallets
-        if is_same_address(_address(_object(item, {"address"})["address"]), wallet)
+        if _is_matching_address(_object(item, {"address"})["address"], wallet)
     ]
     if len(matching) != 1:
         raise ProtocolError(ErrorKind.COMPATIBILITY)
@@ -546,10 +546,9 @@ def _decode_eligibility_stage(
     eligible_address = stage.get("eligibleMinterAddress")
     relation = None
     if eligible_address is not None:
-        parsed_address = _address(eligible_address)
         relation = (
             EligibleMinterRelation.ACTIVE_WALLET
-            if is_same_address(parsed_address, wallet)
+            if _is_matching_address(_string(eligible_address), wallet)
             else EligibleMinterRelation.LINKED_WALLET
         )
     is_eligible_value = stage.get("isEligible")
@@ -710,11 +709,9 @@ def matching_collection_slug(data: object, address: str, expected_chain_id: int)
         matching: set[str] = set()
         for value in results:
             result = _object(value, {"__typename"})
-            result_address = result.get("address")
-            # Search results can include collections from chains with another address format.
-            if not isinstance(result_address, str) or not is_address(result_address):
-                continue
-            if result["__typename"] != "Collection" or not is_same_address(result_address, address):
+            if result["__typename"] != "Collection" or not _is_matching_address(
+                result.get("address"), address
+            ):
                 continue
             chain = _decode_chain(result.get("chain"), network_required=True)
             if chain[1] != expected_chain_id:
@@ -813,6 +810,11 @@ def _scalar_string(value: object) -> str:
     if type(value) is int and 0 <= value < 1 << 64:
         return str(value)
     raise ProtocolError(ErrorKind.INVALID_PROTOCOL_VALUE)
+
+
+def _is_matching_address(value: object, address: str) -> bool:
+    """Compare an address in a list where OpenSea can mix the formats of several blockchains."""
+    return isinstance(value, str) and is_address(value) and is_same_address(value, address)
 
 
 def _address(value: object) -> str:

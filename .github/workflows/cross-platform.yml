@@ -16,11 +16,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os:
-          - ubuntu-22.04
-          - windows-2022
-          - macos-15
-          - macos-15-intel
+        # GitHub cancels a job that gets no Apple silicon machine (macos-15) within 15 minutes, so
+        # that one runs only when started by hand; "Static checks" covers its packages.
+        os: >-
+          ${{ fromJSON(github.event_name == 'workflow_dispatch'
+          && '["ubuntu-22.04", "windows-2022", "macos-15-intel", "macos-15"]'
+          || '["ubuntu-22.04", "windows-2022", "macos-15-intel"]') }}
         python-version:
           - "3.12"
           - "3.13"
@@ -82,6 +83,15 @@ jobs:
 
       - name: Check lockfile
         run: uv lock --check
+
+      - name: Check Apple silicon packages
+        run: |
+          uv export --frozen --no-emit-project --no-hashes --quiet --output-file "$RUNNER_TEMP/requirements.txt"
+          for version in 3.12 3.13; do
+            uv pip install --dry-run --only-binary :all: --python-platform aarch64-apple-darwin \
+              --python-version "$version" --target "$RUNNER_TEMP/apple-silicon" \
+              --requirement "$RUNNER_TEMP/requirements.txt"
+          done
 
       - name: Audit dependencies
         run: uv run --frozen pip-audit

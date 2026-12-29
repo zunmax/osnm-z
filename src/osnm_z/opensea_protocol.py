@@ -536,7 +536,9 @@ def _decode_eligibility_stage(
         stage = {
             **stage,
             "isEligible": wallet_stage["isEligible"],
-            "eligibleMinterAddress": wallet,
+            "eligibleMinterAddress": (
+                stage["eligibleMinterAddress"] if wallet_stage["isEligible"] is False else wallet
+            ),
             "eligibleMaxTotalMintableByWallet": wallet_stage["maxTotalMintableByWallet"],
             "eligiblePrice": wallet_stage.get("price"),
         }

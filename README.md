@@ -427,6 +427,13 @@ after that, start at step 3.
 > | 10 seconds | Reads the wallet state one last time. |
 > | 2 seconds | Checks the RPC connection. |
 > | 0 | Sends the mint. For an allowlist, it first gets the signed mint data from OpenSea. |
+>
+> Started with less than a minute left? The tool still works. It prepares right away and
+> skips the waits that have already passed.
+>
+> Sometimes a creator moves the opening. For an allowlist, the tool checks the opening time
+> every five minutes and again one minute before, and follows the new time. For a public
+> mint, it stops without sending anything and tells you, so you can start it again.
 
 <h3 id="result">6. Read the result</h3>
 

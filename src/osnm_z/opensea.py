@@ -240,9 +240,12 @@ class WalletOpenSeaClient:
             f"is_authenticated={self._authenticated_wallet is not None}, ...)"
         )
 
-    async def collection_metadata(self, slug: str) -> CollectionMetadata:
+    async def collection_metadata(
+        self, slug: str, request_timeout_seconds: float | None = None
+    ) -> CollectionMetadata:
         return await self._retry_request(
-            "collection metadata", lambda: self._collection_metadata_once(slug)
+            "collection metadata",
+            lambda: self._collection_metadata_once(slug, request_timeout_seconds),
         )
 
     async def config_change_transaction_hashes(self, slug: str) -> tuple[str, ...]:
@@ -256,9 +259,13 @@ class WalletOpenSeaClient:
         )
         return decode_config_change_transaction_hashes(data)
 
-    async def _collection_metadata_once(self, slug: str) -> CollectionMetadata:
+    async def _collection_metadata_once(
+        self, slug: str, request_timeout: float | None
+    ) -> CollectionMetadata:
         validate_slug(slug)
-        data = await self._graphql("MintCollectionMetadata", COLLECTION_QUERY, {"slug": slug}, slug)
+        data = await self._graphql(
+            "MintCollectionMetadata", COLLECTION_QUERY, {"slug": slug}, slug, request_timeout
+        )
         return decode_collection(data, slug)
 
     async def resolve_collection(

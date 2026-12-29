@@ -33,9 +33,13 @@ from .launch_timing import (
     PRIVATE_REQUEST_BURST,
     PRIVATE_STAGE_SWITCH_GRACE_SECONDS,
     PRIVATE_UNANSWERED_REQUEST_SECONDS,
+    STAGE_TIME_CHECK_INTERVAL_SECONDS,
+    STAGE_TIME_CHECK_TIMEOUT_SECONDS,
+    STAGE_TIME_REQUEST_TIMEOUT_SECONDS,
     deadline_before,
     ensure_mint_not_expired,
     funding_check_deadline,
+    is_future_phase,
     next_private_action_request_ns,
     nonce_refresh_window,
     opening_request_times_ns,
@@ -58,6 +62,7 @@ from .phase_selection import (
     matching_eligibility_stage,
     stage_name,
     stage_start_nanoseconds,
+    stage_window,
 )
 from .public_mint import (
     PublicMintBroadcastPlan,
@@ -144,17 +149,8 @@ def _require_public_mint_target(context: MintExecutionContext) -> str:
 
 
 async def execute_mint_phase(context: MintExecutionContext) -> TransactionExecutionResult:
-    selected_stage_name = stage_name(context.selected_stage)
-    if context.is_scheduled and context.selected_stage.stage_type != "PUBLIC_SALE":
-        preparation_utc_ns = deadline_before(
-            validate_utc_timestamp_ns(stage_start_nanoseconds(context.selected_stage)),
-            PRIVATE_PREPARATION_LEAD_SECONDS * NANOSECONDS_PER_SECOND,
-        )
-        await logging.animate(
-            f"Waiting for {selected_stage_name} preparation window",
-            wait_until_utc_synchronized(preparation_utc_ns),
-            countdown_utc_ns=stage_start_nanoseconds(context.selected_stage),
-        )
+    if context.selected_stage.stage_type != "PUBLIC_SALE":
+        await _wait_for_private_preparation(context)
     try:
         return await _run_mint_launch(context)
     finally:
@@ -172,6 +168,73 @@ async def execute_mint_phase(context: MintExecutionContext) -> TransactionExecut
             if not task.done() and not task.cancelling():
                 task.cancel()
         await asyncio.gather(*background_tasks, return_exceptions=True)
+
+
+async def _wait_for_private_preparation(context: MintExecutionContext) -> None:
+    """Wait for the preparation time, following the stage if the creator moves it."""
+    while context.is_scheduled:
+        starts_at_ns = validate_utc_timestamp_ns(stage_start_nanoseconds(context.selected_stage))
+        preparation_utc_ns = deadline_before(
+            starts_at_ns, PRIVATE_PREPARATION_LEAD_SECONDS * NANOSECONDS_PER_SECOND
+        )
+        next_check_utc_ns = min(
+            preparation_utc_ns,
+            utc_now_ns() + STAGE_TIME_CHECK_INTERVAL_SECONDS * NANOSECONDS_PER_SECOND,
+        )
+        await logging.animate(
+            f"Waiting for {stage_name(context.selected_stage)} preparation window",
+            wait_until_utc_synchronized(next_check_utc_ns),
+            countdown_utc_ns=starts_at_ns,
+        )
+        await _refresh_stage_times(context)
+        if (
+            next_check_utc_ns == preparation_utc_ns
+            and stage_start_nanoseconds(context.selected_stage) == starts_at_ns
+        ):
+            return
+
+
+async def _refresh_stage_times(context: MintExecutionContext) -> None:
+    """Read the stage times again, keeping the earlier ones if OpenSea does not supply them."""
+    stage = context.selected_stage
+    remaining_seconds = (stage_start_nanoseconds(stage) - utc_now_ns()) / NANOSECONDS_PER_SECOND
+    timeout_seconds = min(
+        STAGE_TIME_CHECK_TIMEOUT_SECONDS, remaining_seconds - PRIVATE_MINIMUM_PREPARATION_SECONDS
+    )
+    if timeout_seconds <= 0:
+        return
+    try:
+        async with asyncio.timeout(timeout_seconds):
+            metadata = await context.client.collection_metadata(
+                context.metadata.slug,
+                min(STAGE_TIME_REQUEST_TIMEOUT_SECONDS, timeout_seconds)
+                * OPENSEA_REQUEST_TIMEOUT_FRACTION,
+            )
+    except (ProtocolError, TimeoutError) as error:
+        detail = str(error) or "request timed out"
+        logging.warn(f"Opening time check failed; using the earlier time: {detail}")
+        return
+    current = next(
+        (
+            candidate
+            for candidate in metadata.stages
+            if candidate.start_time
+            and (candidate.stage_index, candidate.stage_type, candidate.uuid)
+            == (stage.stage_index, stage.stage_type, stage.uuid)
+        ),
+        None,
+    )
+    if current is None:
+        logging.warn("OpenSea no longer lists the selected stage; using the earlier opening time.")
+        return
+    if stage_start_nanoseconds(current) != stage_start_nanoseconds(stage):
+        logging.warn(f"The creator moved the opening of {stage_name(stage)}; following it.")
+    # The earlier price stays, so a raised price still stops the mint.
+    context.selected_stage = replace(
+        stage, start_time=current.start_time, end_time=current.end_time
+    )
+    context.phase = stage_window(context.selected_stage)
+    context.is_scheduled = is_future_phase(context.phase.starts_at)
 
 
 async def _run_mint_launch(context: MintExecutionContext) -> TransactionExecutionResult:

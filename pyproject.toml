@@ -26,7 +26,6 @@ dependencies = [
   "eth-typing==6.0.0",
   "eth-utils==6.0.0",
   "httpx[http2]==0.28.1",
-  "orjson==3.11.9",
 ]
 
 [project.optional-dependencies]

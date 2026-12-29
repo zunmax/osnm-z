@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import re
 from dataclasses import dataclass, field
 from decimal import (
@@ -18,10 +17,10 @@ from enum import Enum
 from typing import Any
 from urllib.parse import urlsplit
 
-import orjson
 from eth_utils.address import is_address, is_same_address, to_checksum_address
 
 from .domain import UINT256_MAX, ZERO_ADDRESS
+from .json_codec import decode_json
 from .scheduling import NANOSECONDS_PER_SECOND, parse_rfc3339_ns
 
 SIWE_STATEMENT = (
@@ -615,10 +614,6 @@ def _decode_native_price(value: object) -> tuple[int | None, str | None]:
     return amount, identifier
 
 
-def _reject_nonstandard_json_number(value: str) -> object:
-    raise ValueError(f"non-standard JSON number {value}")
-
-
 def decode_mint_action(data: object) -> MintTransactionAction:
     """Extract the sole transaction without applying local mint policy to its payload."""
     try:
@@ -696,14 +691,14 @@ def decode_transaction(value: object) -> MintTransactionAction:
 
 def validate_authentication_response(response_body: bytes, wallet: str) -> None:
     try:
-        response = orjson.loads(response_body)
+        response = decode_json(response_body)
         if not isinstance(response, dict):
             raise TypeError
         user = response["user"]
         if not isinstance(user, dict):
             raise TypeError
         authenticated_address = _address(user["address"])
-    except (orjson.JSONDecodeError, KeyError, TypeError) as error:
+    except (KeyError, TypeError, ValueError) as error:
         raise ProtocolError(ErrorKind.COMPATIBILITY) from error
     if not is_same_address(authenticated_address, wallet):
         raise ProtocolError(ErrorKind.AUTHENTICATION_SESSION_MISMATCH)
@@ -868,9 +863,9 @@ def _optional_uint(value: object, bits: int) -> int | None:
 def decode_nonce_response(body: bytes) -> str:
     """Accept only the bounded alphanumeric nonce required by SIWE."""
     try:
-        decoded = _object(orjson.loads(body), {"nonce"})
+        decoded = _object(decode_json(body), {"nonce"})
         nonce = _string(decoded["nonce"])
-    except (orjson.JSONDecodeError, TypeError, KeyError) as error:
+    except (KeyError, TypeError, ValueError) as error:
         raise ProtocolError(ErrorKind.INVALID_NONCE_RESPONSE) from error
     if not 8 <= len(nonce) <= 256 or not nonce.isascii() or not nonce.isalnum():
         raise ProtocolError(ErrorKind.INVALID_NONCE_RESPONSE)
@@ -880,9 +875,6 @@ def decode_nonce_response(body: bytes) -> str:
 def decode_graphql_envelope(body: bytes) -> dict[str, Any]:
     """Retain exact numeric prices when decoding OpenSea responses."""
     try:
-        decoded = json.loads(
-            body, parse_float=Decimal, parse_constant=_reject_nonstandard_json_number
-        )
-        return _object(decoded, set())
+        return _object(decode_json(body, parse_float=Decimal), set())
     except (ValueError, TypeError, DecimalException) as error:
         raise ProtocolError(ErrorKind.COMPATIBILITY) from error

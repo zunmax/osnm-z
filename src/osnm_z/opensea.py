@@ -12,7 +12,6 @@ from typing import Any
 from urllib.parse import urljoin, urlsplit
 
 import httpx
-import orjson
 from eth_utils.address import is_address, is_same_address, to_checksum_address
 
 from . import __version__, logging
@@ -25,6 +24,7 @@ from .config import (
     OpenSeaConfig,
 )
 from .domain import ZERO_ADDRESS
+from .json_codec import encode_json
 from .opensea_protocol import (
     SIWE_STATEMENT,
     CollectionLocator,
@@ -525,7 +525,7 @@ class WalletOpenSeaClient:
                 "POST",
                 url,
                 headers=request_headers,
-                content=None if body is None else orjson.dumps(body),
+                content=None if body is None else encode_json(body),
                 timeout=self._client.timeout if request_timeout is None else request_timeout,
             )
             sent_at = time.time()

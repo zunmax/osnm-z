@@ -7,13 +7,13 @@ from collections.abc import Sequence
 from typing import Any
 
 import httpx
-import orjson
 from eth_abi import decode, encode  # type: ignore[attr-defined]
 from eth_abi.exceptions import DecodingError
 from eth_utils.address import is_address, to_checksum_address
 
 from . import logging
 from .config import HTTP_KEEPALIVE_EXPIRY_SECONDS, ChainConfig
+from .json_codec import decode_json, encode_json
 from .rpc_protocol import (
     BatchReadError,
     ChainError,
@@ -664,7 +664,7 @@ class ChainGateway:
             request = self._client.build_request(
                 "POST",
                 endpoint,
-                content=orjson.dumps(payload),
+                content=encode_json(payload),
                 headers={"content-type": "application/json"},
                 timeout=request_budget,
             )
@@ -686,10 +686,7 @@ class ChainGateway:
                         if len(chunk) > RPC_RESPONSE_LIMIT - len(body):
                             raise invalid_rpc_response()
                         body.extend(chunk)
-                    try:
-                        return orjson.loads(body)
-                    except orjson.JSONDecodeError as error:
-                        raise invalid_rpc_response() from error
+                    return decode_json(body)
                 except ValueError as error:
                     raise invalid_rpc_response() from error
                 finally:

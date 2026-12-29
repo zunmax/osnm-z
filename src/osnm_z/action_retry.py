@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable
 from enum import Enum
 
 from . import logging
-from .config import DEFAULT_OPENSEA_ATTEMPTS
+from .chain import SINGLE_RPC_WARMUP_TIMEOUT_SECONDS
 from .errors import MintError
 from .opensea_protocol import ErrorKind, ProtocolError
 from .phase_selection import current_unix_timestamp
@@ -34,7 +34,6 @@ def private_action_retry_message(disposition: PrivateActionRetryDisposition) -> 
         PrivateActionRetryDisposition.PREOPEN: (
             "OpenSea mint data is not available yet; retrying."
         ),
-        PrivateActionRetryDisposition.TERMINAL: "OpenSea mint-data request failed.",
     }[disposition]
 
 
@@ -46,14 +45,8 @@ async def retry_committed_operation[T](
     retry_interval_ms: int,
     *,
     recovery_deadline_ns: int | None = None,
-    attempt_timeout_seconds: Sequence[float] | None = None,
 ) -> T:
     """Use the recovery deadline when supplied; otherwise use the attempt budget."""
-    if attempt_timeout_seconds is not None and (
-        not attempt_timeout_seconds or any(value <= 0 for value in attempt_timeout_seconds)
-    ):
-        raise ValueError("attempt timeout ladder must contain only positive values")
-    attempt_limit = max(configured_attempts, DEFAULT_OPENSEA_ATTEMPTS)
     attempt = 0
     last_error: ChainError | TimeoutError | None = None
     while True:
@@ -63,32 +56,23 @@ async def retry_committed_operation[T](
             if last_error is not None:
                 raise last_error
             raise MintError(f"{label} did not finish before the mint-data window")
+        timeout_seconds = SINGLE_RPC_WARMUP_TIMEOUT_SECONDS[
+            min(attempt, len(SINGLE_RPC_WARMUP_TIMEOUT_SECONDS) - 1)
+        ]
+        now_seconds = utc_now_ns() / NANOSECONDS_PER_SECOND
+        if phase_ends_at is not None:
+            timeout_seconds = min(timeout_seconds, phase_ends_at - now_seconds)
+        if recovery_deadline_ns is not None:
+            timeout_seconds = min(
+                timeout_seconds, recovery_deadline_ns / NANOSECONDS_PER_SECOND - now_seconds
+            )
         attempt += 1
         try:
-            remaining_seconds: float | None = None
-            if phase_ends_at is not None:
-                remaining_seconds = phase_ends_at - utc_now_ns() / NANOSECONDS_PER_SECOND
-            if recovery_deadline_ns is not None:
-                recovery_seconds = (recovery_deadline_ns - utc_now_ns()) / NANOSECONDS_PER_SECOND
-                remaining_seconds = (
-                    recovery_seconds
-                    if remaining_seconds is None
-                    else min(remaining_seconds, recovery_seconds)
-                )
-            if attempt_timeout_seconds is not None:
-                ladder_timeout = attempt_timeout_seconds[
-                    min(attempt - 1, len(attempt_timeout_seconds) - 1)
-                ]
-                remaining_seconds = (
-                    ladder_timeout
-                    if remaining_seconds is None
-                    else min(remaining_seconds, ladder_timeout)
-                )
-            async with asyncio.timeout(remaining_seconds):
+            async with asyncio.timeout(timeout_seconds):
                 return await operation()
         except (ChainError, TimeoutError) as error:
             last_error = error
-            if recovery_deadline_ns is None and attempt >= attempt_limit:
+            if recovery_deadline_ns is None and attempt >= configured_attempts:
                 raise
             if recovery_deadline_ns is not None and utc_now_ns() >= recovery_deadline_ns:
                 raise

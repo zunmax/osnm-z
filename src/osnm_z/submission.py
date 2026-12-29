@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import time
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 
 from . import logging
 from .chain import ChainGateway
@@ -31,7 +31,6 @@ from .rpc_protocol import (
 )
 from .scheduling import (
     NANOSECONDS_PER_MILLISECOND,
-    LaunchClock,
     format_launch_delta_ms,
     utc_now_ns,
 )
@@ -54,7 +53,6 @@ class SubmissionContext:
     expected_nft_recipient: str
     expected_nft_quantity: int
     public_broadcast_plan: PublicMintBroadcastPlan | None = None
-    launch_clock: LaunchClock | None = None
     is_scheduled: bool = False
     phase_ends_at: int | None = None
 
@@ -102,12 +100,11 @@ async def submit_prepared_mint(
     prepared: PreparedMintSubmission,
 ) -> TransactionExecutionResult:
     if context.public_broadcast_plan is not None:
-        launch_clock = await logging.animate(
+        await logging.animate(
             "Waiting for the configured public mint broadcast time",
-            wait_for_public_broadcast(context.public_broadcast_plan, context.launch_clock),
+            wait_for_public_broadcast(context.public_broadcast_plan),
             countdown_utc_ns=context.public_broadcast_plan.starts_at_ns,
         )
-        context = replace(context, launch_clock=launch_clock)
     ensure_mint_not_expired(context.phase_ends_at)
     submission = await broadcast_signed_transaction(context, prepared.signed, prepared.nonce)
     transaction_hash = submission.transaction_hash

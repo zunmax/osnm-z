@@ -45,9 +45,7 @@ from .transaction import SignedTransaction
 RPC_RESPONSE_LIMIT = 1024 * 1024
 RPC_BATCH_MAX_CALLS = 250
 WALLET_SNAPSHOT_MAX_ATTEMPTS = 2
-SUBMISSION_RPC_REWARM_TIMEOUT_SECONDS = 1.0
 SINGLE_RPC_WARMUP_TIMEOUT_SECONDS = (3.0, 4.0, 5.0, 6.0, 7.0)
-ENDPOINT_PREPARATION_TOTAL_TIMEOUT_SECONDS = 10.0
 SUBMISSION_ATTEMPT_TIMEOUT_SECONDS = 3.0
 SUBMISSION_RETRY_DELAYS_SECONDS = (0.05, 0.2, 0.5, 1.0)
 MULTICALL3_ADDRESS = to_checksum_address("0xcA11bde05977b3631167028862bE2a173976CA11")
@@ -82,7 +80,7 @@ class ChainGateway:
         "_submission_limiter",
     )
 
-    def __init__(self, timeout_seconds: float, max_connections: int = 100) -> None:
+    def __init__(self, timeout_seconds: float, max_connections: int) -> None:
         try:
             if max_connections <= 0 or timeout_seconds <= 0:
                 raise ValueError
@@ -128,17 +126,10 @@ class ChainGateway:
         return ChainConfig(chain_id, rpc_url)
 
     async def warm_submission_endpoint(
-        self, config: ChainConfig, *, timeout_seconds: float | None = None
+        self, config: ChainConfig, *, timeout_seconds: float
     ) -> None:
-        """Verify the configured chain within the preparation retry budget."""
-        budget_seconds = min(
-            self._request_timeout_seconds,
-            ENDPOINT_PREPARATION_TOTAL_TIMEOUT_SECONDS
-            if timeout_seconds is None
-            else timeout_seconds,
-        )
-        if budget_seconds <= 0:
-            raise ChainError("RPC endpoint preparation deadline has elapsed")
+        """Verify the configured chain, retrying failed requests within the time limit."""
+        budget_seconds = min(self._request_timeout_seconds, timeout_seconds)
         last_error: ChainError | None = None
         try:
             async with asyncio.timeout(budget_seconds):
@@ -161,7 +152,7 @@ class ChainGateway:
         self,
         config: ChainConfig,
         *,
-        timeout_seconds: float = SUBMISSION_RPC_REWARM_TIMEOUT_SECONDS,
+        timeout_seconds: float,
     ) -> None:
         """Refresh the RPC connection and reject a changed chain."""
         try:
@@ -283,13 +274,6 @@ class ChainGateway:
     ) -> tuple[bytes | ChainError, ...]:
         """Execute independent latest-state calls through Multicall3, with RPC batch fallback."""
         validated = validate_contract_calls(calls)
-        if not validated:
-            return ()
-        if len(validated) == 1:
-            try:
-                return (await self.contract_call(config, *validated[0]),)
-            except ChainError as error:
-                return (_normalize_read_error(error),)
         cache_key = (config.chain_id, config.rpc_url)
         if self._multicall_available.get(cache_key, True):
             try:
@@ -311,48 +295,6 @@ class ChainGateway:
                 if isinstance(error, (RpcResponseError, _MulticallUnavailable)):
                     self._multicall_available[cache_key] = False
         return await self._rpc_contract_reads(config, validated)
-
-    async def submission_inputs(
-        self,
-        config: ChainConfig,
-        wallet: str,
-        fee_estimate: FeeEstimate | None = None,
-    ) -> SubmissionInputs:
-        endpoint = config.rpc_url
-        if not is_address(wallet):
-            raise invalid_rpc_response()
-        address = to_checksum_address(wallet)
-        calls: list[tuple[str, list[object]]]
-        if fee_estimate is None:
-            calls = [
-                ("eth_getBlockByNumber", ["latest", False]),
-                ("eth_getTransactionCount", [address, "latest"]),
-                ("eth_getTransactionCount", [address, "pending"]),
-                ("eth_maxPriorityFeePerGas", []),
-            ]
-        else:
-            calls = [
-                ("eth_getTransactionCount", [address, "latest"]),
-                ("eth_getTransactionCount", [address, "pending"]),
-            ]
-        raw = await self._batch_results(endpoint, calls)
-        error = next((value for value in raw if isinstance(value, ChainError)), None)
-        if error is not None:
-            raise error
-        try:
-            if fee_estimate is None:
-                latest_nonce = parse_json_rpc_quantity(raw[1], 64)
-                pending_nonce = parse_json_rpc_quantity(raw[2], 64)
-                estimate = decode_fee_inputs(raw[0], raw[3])
-            else:
-                latest_nonce = parse_json_rpc_quantity(raw[0], 64)
-                pending_nonce = parse_json_rpc_quantity(raw[1], 64)
-                estimate = fee_estimate
-            if latest_nonce > pending_nonce:
-                raise ValueError
-        except (TypeError, ValueError) as error:
-            raise invalid_rpc_response() from error
-        return SubmissionInputs(pending_nonce, estimate)
 
     async def send_raw_transaction(self, config: ChainConfig, signed: SignedTransaction) -> str:
         """Send one signed transaction, repeating the same bytes until the RPC accepts them.

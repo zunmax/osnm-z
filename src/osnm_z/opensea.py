@@ -16,7 +16,6 @@ from eth_utils.address import is_address, is_same_address, to_checksum_address
 from . import __version__, logging
 from .config import (
     APP_ID,
-    DEFAULT_OPENSEA_ATTEMPTS,
     GRAPHQL_URL,
     HTTP_KEEPALIVE_EXPIRY_SECONDS,
     SITE_URL,
@@ -550,12 +549,11 @@ class WalletOpenSeaClient:
     async def _retry_request[T](
         self, operation_name: str, operation: Callable[[], Awaitable[T]]
     ) -> T:
-        attempt_limit = max(self._attempts, DEFAULT_OPENSEA_ATTEMPTS)
-        for attempt in range(1, attempt_limit + 1):
+        for attempt in range(1, self._attempts + 1):
             try:
                 return await operation()
             except ProtocolError as error:
-                if not is_retryable_request_error(error) or attempt == attempt_limit:
+                if not is_retryable_request_error(error) or attempt == self._attempts:
                     raise
                 logging.warn(f"OpenSea {operation_name} attempt {attempt} failed: {error}")
                 await asyncio.sleep(

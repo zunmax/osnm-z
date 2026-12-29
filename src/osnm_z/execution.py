@@ -14,11 +14,7 @@ from .action_retry import (
     private_action_retry_message,
     retry_committed_operation,
 )
-from .chain import (
-    ENDPOINT_PREPARATION_TOTAL_TIMEOUT_SECONDS,
-    SINGLE_RPC_WARMUP_TIMEOUT_SECONDS,
-    ChainGateway,
-)
+from .chain import ChainGateway
 from .concurrency import gather_fail_fast
 from .config import AppConfig, ChainConfig
 from .domain import PhaseWindow
@@ -29,7 +25,9 @@ from .launch_timing import (
     PRIVATE_CONNECTION_PREPARATION_LEAD_SECONDS,
     PRIVATE_CONNECTION_PREPARATION_TIMEOUT_SECONDS,
     PRIVATE_LAUNCH_REAUTHENTICATION_TIMEOUT_SECONDS,
+    PRIVATE_MINIMUM_PREPARATION_SECONDS,
     PRIVATE_PREPARATION_LEAD_SECONDS,
+    PRIVATE_RATE_LIMIT_REFILL_SECONDS,
     PRIVATE_REAUTHENTICATION_LEAD_SECONDS,
     PRIVATE_STAGE_SWITCH_GRACE_SECONDS,
     deadline_before,
@@ -40,13 +38,13 @@ from .launch_timing import (
     opening_request_times_ns,
     preparation_deadline,
     rewarm_submission_endpoint,
-    warm_submission_endpoint,
 )
 from .network_time import wait_until_utc_synchronized
 from .opensea import WalletOpenSeaClient
 from .opensea_protocol import (
     CollectionMetadata,
     EligibilitySnapshot,
+    ErrorKind,
     MintTransactionAction,
     ProtocolError,
     StageMetadata,
@@ -57,7 +55,6 @@ from .phase_selection import (
     matching_eligibility_stage,
     stage_name,
     stage_start_nanoseconds,
-    validate_mint_limits,
 )
 from .public_mint import (
     PublicMintBroadcastPlan,
@@ -188,16 +185,13 @@ async def _run_mint_launch(context: MintExecutionContext) -> TransactionExecutio
     if (
         preparation_deadline_ns is not None
         and preparation_deadline_ns - utc_now_ns()
-        < ENDPOINT_PREPARATION_TOTAL_TIMEOUT_SECONDS * NANOSECONDS_PER_SECOND
+        < PRIVATE_MINIMUM_PREPARATION_SECONDS * NANOSECONDS_PER_SECOND
     ):
         preparation_deadline_ns = None
     logging.info(f"Preparing {selected_stage_name}.")
     if is_public:
         public_mint_target = _require_public_mint_target(context)
-        public_snapshot, _ = await gather_fail_fast(
-            prepare_single_public_launch(context, wallet, public_mint_target),
-            warm_submission_endpoint(context.gateway, context.chain),
-        )
+        public_snapshot = await prepare_single_public_launch(context, wallet, public_mint_target)
         public_context_result = public_snapshot.public_context
         action = public_snapshot.action
         inputs = public_snapshot.inputs
@@ -205,15 +199,6 @@ async def _run_mint_launch(context: MintExecutionContext) -> TransactionExecutio
         public_broadcast_plan = public_snapshot.broadcast_plan
     else:
         public_broadcast_plan = None
-        snapshot_operation = retry_committed_operation(
-            f"Preparing {selected_stage_name}",
-            lambda: prepare_single_wallet_launch(context, wallet),
-            context.phase.ends_at,
-            context.config.opensea.attempts,
-            context.config.opensea.retry_interval_ms,
-            recovery_deadline_ns=preparation_deadline_ns,
-            attempt_timeout_seconds=SINGLE_RPC_WARMUP_TIMEOUT_SECONDS,
-        )
         if context.is_scheduled:
             context.mint_data_preparation_task = asyncio.create_task(
                 prepare_private_mint_connection(context, stage_launch_clock)
@@ -225,11 +210,13 @@ async def _run_mint_launch(context: MintExecutionContext) -> TransactionExecutio
                     stage_launch_clock,
                 )
             )
-        snapshot, _ = await gather_fail_fast(
-            snapshot_operation,
-            warm_submission_endpoint(
-                context.gateway, context.chain, deadline_ns=preparation_deadline_ns
-            ),
+        snapshot = await retry_committed_operation(
+            f"Preparing {selected_stage_name}",
+            lambda: prepare_single_wallet_launch(context, wallet),
+            context.phase.ends_at,
+            context.config.opensea.attempts,
+            context.config.opensea.retry_interval_ms,
+            recovery_deadline_ns=preparation_deadline_ns,
         )
         inputs = snapshot.inputs
         balance = snapshot.balance
@@ -368,7 +355,6 @@ async def _run_mint_launch(context: MintExecutionContext) -> TransactionExecutio
                 broadcast_utc_ns, PRIVATE_CALLDATA_LEAD_MS * NANOSECONDS_PER_MILLISECOND
             ),
         )
-    submission_context = replace(submission_context, launch_clock=launch_clock)
     logging.section("Mint execution")
     if is_public:
         logging.success("Public mint transaction built from on-chain settings.")
@@ -451,13 +437,11 @@ async def _refresh_launch_data(
                 context.metadata,
                 wallet,
                 _require_public_mint_target(context),
-                utc_now_ns(),
             ),
             public_ends_at,
             context.config.opensea.attempts,
             context.config.opensea.retry_interval_ms,
             recovery_deadline_ns=deadline_ns,
-            attempt_timeout_seconds=SINGLE_RPC_WARMUP_TIMEOUT_SECONDS,
         ),
         connection_check,
     )
@@ -467,12 +451,6 @@ async def _refresh_launch_data(
 async def prepare_single_wallet_launch(
     context: MintExecutionContext, wallet: str
 ) -> PrivateMintLaunchSnapshot:
-    validate_mint_limits(
-        context.metadata,
-        context.selected_stage,
-        context.eligibility,
-        context.quantity,
-    )
     stage_eligibility = matching_eligibility_stage(context.eligibility, context.selected_stage)
     native_price, price_chain = effective_native_mint_price(
         context.selected_stage, stage_eligibility
@@ -512,7 +490,6 @@ async def prepare_single_public_launch(
             None,
             context.config.opensea.attempts,
             context.config.opensea.retry_interval_ms,
-            attempt_timeout_seconds=SINGLE_RPC_WARMUP_TIMEOUT_SECONDS,
         ),
         retry_committed_operation(
             "Public mint settings",
@@ -522,12 +499,10 @@ async def prepare_single_public_launch(
                 context.metadata,
                 wallet,
                 public_mint_target,
-                utc_now_ns(),
             ),
             None,
             context.config.opensea.attempts,
             context.config.opensea.retry_interval_ms,
-            attempt_timeout_seconds=SINGLE_RPC_WARMUP_TIMEOUT_SECONDS,
         ),
     )
     public_context, stats = public_data
@@ -646,6 +621,8 @@ async def _first_selected_stage_action(
                     continue
                 logging.warn(private_action_retry_message(classification))
                 retry_after_seconds = answer.result.retry_after_seconds
+                if retry_after_seconds is None and answer.result.kind is ErrorKind.RATE_LIMITED:
+                    retry_after_seconds = PRIVATE_RATE_LIMIT_REFILL_SECONDS
             else:
                 logging.warn(f"OpenSea returned another stage; retrying for {selected_name}.")
             next_request_ns = max(

@@ -676,10 +676,7 @@ def decode_transaction(value: object) -> MintTransactionAction:
         data = _string(transaction["data"])
         if re.fullmatch(r"0x(?:[0-9a-fA-F]{2})*", data) is None:
             raise ProtocolError(ErrorKind.INVALID_PROTOCOL_VALUE)
-        try:
-            calldata = bytes.fromhex(data[2:])
-        except ValueError as error:
-            raise ProtocolError(ErrorKind.INVALID_PROTOCOL_VALUE) from error
+        calldata = bytes.fromhex(data[2:])
         scalar_value = transaction["value"]
         if scalar_value is None:
             scalar_value = "0"
@@ -807,17 +804,7 @@ def _decode_chain(value: object, *, network_required: bool) -> tuple[str, int]:
     identifier = _string(chain["identifier"])
     if not network_required:
         return identifier, 0
-    return identifier, _network_id(chain["networkId"])
-
-
-def _network_id(value: object) -> int:
-    if type(value) is int:
-        return _uint(value, 64)
-    if isinstance(value, str) and value.isascii() and value.isdigit():
-        result = int(value)
-        if result < 1 << 64:
-            return result
-    raise ProtocolError(ErrorKind.INVALID_PROTOCOL_VALUE)
+    return identifier, _uint(chain["networkId"], 64)
 
 
 def _scalar_string(value: object) -> str:

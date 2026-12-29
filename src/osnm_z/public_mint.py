@@ -88,8 +88,7 @@ async def resolve_public_mint_context_and_stats(
     chain: ChainConfig,
     collection: CollectionMetadata,
     wallet: str,
-    seadrop_address: str = OPENSEA_SEADROP_ADDRESS,
-    now_ns: int | None = None,
+    seadrop_address: str,
 ) -> tuple[PublicMintContext, PublicMintStats]:
     """Resolve public configuration and one wallet's stats in one contract-read batch."""
     if not is_address(wallet) or is_same_address(wallet, ZERO_ADDRESS):
@@ -101,7 +100,6 @@ async def resolve_public_mint_context_and_stats(
         collection,
         seadrop_address,
         ((collection.address, stats_calldata),),
-        now_ns,
     )
     stats_result = additional[0]
     if isinstance(stats_result, ChainError):
@@ -248,7 +246,6 @@ async def _resolve_public_mint_data(
     collection: CollectionMetadata,
     seadrop_address: str,
     additional_calls: tuple[tuple[str, bytes], ...],
-    now_ns: int | None,
 ) -> tuple[PublicMintContext, tuple[bytes | ChainError, ...]]:
     if collection.drop_kind != "Erc721SeaDropV1":
         raise PublicMintError("collection does not use the supported ERC-721 SeaDrop contract")
@@ -270,10 +267,7 @@ async def _resolve_public_mint_data(
         config, encoded_recipients, additional = await _read_public_drop_configuration(
             gateway, chain, target, nft_argument, additional_calls
         )
-    current_utc_ns = utc_now_ns() if now_ns is None else now_ns
-    if current_utc_ns < 0:
-        raise PublicMintError("current UTC time is invalid")
-    if config.end_time * NANOSECONDS_PER_SECOND <= current_utc_ns:
+    if config.end_time * NANOSECONDS_PER_SECOND <= utc_now_ns():
         raise PublicMintError("the on-chain public drop has ended")
     fee_recipient: str = OPENSEA_FEE_RECIPIENT
     if config.restrict_fee_recipients:

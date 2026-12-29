@@ -5,12 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from . import logging
-from .chain import (
-    ENDPOINT_PREPARATION_TOTAL_TIMEOUT_SECONDS,
-    SINGLE_RPC_WARMUP_TIMEOUT_SECONDS,
-    SUBMISSION_RPC_REWARM_TIMEOUT_SECONDS,
-    ChainGateway,
-)
+from .chain import SINGLE_RPC_WARMUP_TIMEOUT_SECONDS, ChainGateway
 from .config import ChainConfig
 from .errors import MintError
 from .public_mint import PublicMintBroadcastPlan
@@ -23,18 +18,21 @@ from .scheduling import (
 )
 
 PRIVATE_PREPARATION_LEAD_SECONDS = 60
+PRIVATE_MINIMUM_PREPARATION_SECONDS = 10
 PRIVATE_REAUTHENTICATION_LEAD_SECONDS = 20
 PRIVATE_CONNECTION_PREPARATION_LEAD_SECONDS = 10
 PRIVATE_CONNECTION_PREPARATION_TIMEOUT_SECONDS = 3.0
 PRIVATE_CALLDATA_LEAD_MS = 1_000
 # OpenSea allows five mint-data requests, then one more every four seconds.
 PRIVATE_PREOPEN_RETRY_INTERVAL_MS = 500
+PRIVATE_RATE_LIMIT_REFILL_SECONDS = 4.0
 # OpenSea can already accept a request that reaches it this long before the stage starts.
 PRIVATE_OPENING_MARGIN_MS = 75
 # OpenSea can keep answering for the previous stage shortly after the next one starts.
 PRIVATE_STAGE_SWITCH_GRACE_SECONDS = 5
 PRIVATE_RETRY_AFTER_MARGIN_SECONDS = 0.03
 PRIVATE_LAUNCH_REAUTHENTICATION_TIMEOUT_SECONDS = 3.0
+SUBMISSION_RPC_REWARM_TIMEOUT_SECONDS = 1.0
 NONCE_REFRESH_LEAD_SECONDS = 10
 NONCE_CUTOFF_LEAD_SECONDS = 2
 NONCE_RECOVERY_WINDOW_SECONDS = NONCE_REFRESH_LEAD_SECONDS - NONCE_CUTOFF_LEAD_SECONDS
@@ -137,28 +135,14 @@ def nonce_refresh_window(launch_utc_ns: int, broadcast_utc_ns: int) -> NonceRefr
     return NonceRefreshWindow(refresh_utc_ns, cutoff_utc_ns)
 
 
-async def warm_submission_endpoint(
-    gateway: ChainGateway, chain: ChainConfig, *, deadline_ns: int | None = None
-) -> None:
-    timeout_seconds = ENDPOINT_PREPARATION_TOTAL_TIMEOUT_SECONDS
-    if deadline_ns is not None:
-        timeout_seconds = min(
-            timeout_seconds,
-            max(0, (deadline_ns - utc_now_ns()) / NANOSECONDS_PER_SECOND),
-        )
-    await gateway.warm_submission_endpoint(chain, timeout_seconds=timeout_seconds)
-
-
 async def rewarm_submission_endpoint(
-    gateway: ChainGateway, chain: ChainConfig, *, deadline_ns: int | None = None
+    gateway: ChainGateway, chain: ChainConfig, *, deadline_ns: int
 ) -> None:
     """Check the RPC connection within the remaining preparation window."""
-    timeout_seconds = SUBMISSION_RPC_REWARM_TIMEOUT_SECONDS
-    if deadline_ns is not None:
-        timeout_seconds = min(
-            timeout_seconds,
-            max(0, (deadline_ns - utc_now_ns()) / NANOSECONDS_PER_SECOND),
-        )
+    timeout_seconds = min(
+        SUBMISSION_RPC_REWARM_TIMEOUT_SECONDS,
+        (deadline_ns - utc_now_ns()) / NANOSECONDS_PER_SECOND,
+    )
     if timeout_seconds <= 0:
         return
     try:
@@ -167,16 +151,11 @@ async def rewarm_submission_endpoint(
         logging.warn(f"Final RPC check failed; submission will still use this endpoint: {error}")
 
 
-async def wait_for_public_broadcast(
-    public_plan: PublicMintBroadcastPlan | None,
-    launch_clock: LaunchClock | None,
-) -> LaunchClock | None:
+async def wait_for_public_broadcast(public_plan: PublicMintBroadcastPlan) -> None:
     """Wait for the configured public broadcast time."""
-    if public_plan is None:
-        return launch_clock
-    active_clock = launch_clock or LaunchClock(public_plan.starts_at_ns)
-    await active_clock.wait_until_lead_ns(public_plan.offset_ms * NANOSECONDS_PER_MILLISECOND)
-    return active_clock
+    await LaunchClock(public_plan.starts_at_ns).wait_until_lead_ns(
+        public_plan.offset_ms * NANOSECONDS_PER_MILLISECOND
+    )
 
 
 def ensure_mint_not_expired(phase_ends_at: int | None) -> None:

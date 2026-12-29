@@ -19,7 +19,6 @@ from .launch_timing import (
 from .network_time import synchronize_utc
 from .opensea import WalletOpenSeaClient
 from .opensea_protocol import EligibilitySnapshot, ProtocolError, parse_collection_locator
-from .outcomes import ExecutionState
 from .phase_selection import (
     build_phase_options,
     current_unix_timestamp,
@@ -28,7 +27,6 @@ from .phase_selection import (
     stage_window,
     validate_mint_limits,
     validate_snapshot_shape,
-    validate_stage_windows,
     warn_exhausted_stages,
 )
 from .public_mint import (
@@ -40,8 +38,6 @@ CLOCK_WARNING_THRESHOLD_SECONDS = 0.2
 
 
 async def execute_command(command: str) -> None:
-    if command not in {"mint", "doctor"}:
-        raise MintError(f"unknown command {command}")
     logging.section("Configuration")
     loaded = LoadedConfig.load()
     signer = loaded.signer
@@ -68,8 +64,8 @@ async def run_diagnostics(config: AppConfig, signer: WalletSigner) -> None:
             gateway.prepare_chain(config.rpc_url),
         )
         await logging.animate(
-            "Loading RPC fee and nonce data",
-            gateway.submission_inputs(
+            "Loading RPC wallet and fee data",
+            gateway.wallet_snapshot(
                 chain,
                 signer.identity.address,
                 configured_fee_estimate(config.fees),
@@ -101,7 +97,6 @@ async def run_mint(config: AppConfig, signer: WalletSigner) -> None:
             "Loading the OpenSea collection",
             client.resolve_collection(locator, chain.chain_id),
         )
-        validate_stage_windows(metadata)
         logging.success(f"Loaded OpenSea collection {metadata.slug}.")
         logging.section("Wallet eligibility")
         eligibility: EligibilitySnapshot
@@ -180,5 +175,5 @@ async def run_mint(config: AppConfig, signer: WalletSigner) -> None:
                 public_mint_target=public_mint_target,
             )
         )
-        if outcome.state is not ExecutionState.COMPLETED:
+        if outcome.receipt is None:
             raise MintError(f"Mint not confirmed; check {outcome.submission.transaction_hash}")

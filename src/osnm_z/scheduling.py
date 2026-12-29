@@ -91,8 +91,6 @@ def parse_rfc3339_ns(value: str) -> int:
     if int(zone[1:3]) > 23 or int(zone[4:6]) > 59:
         raise ValueError("invalid UTC offset")
     parsed = datetime.fromisoformat(matched["date"] + zone)
-    if parsed.tzinfo is None:
-        raise ValueError
     delta = parsed.astimezone(UTC) - datetime(1970, 1, 1, tzinfo=UTC)
     seconds = delta.days * 86_400 + delta.seconds
     fraction = (matched["fraction"] or "").ljust(9, "0")

@@ -183,8 +183,6 @@ class LoadedConfig:
         except WalletSignerError as error:
             raise _invalid("WALLET_KEY", "expected a valid private key") from error
         app = _parse_app_config(values)
-        if values:
-            raise ConfigError(f".env contains the unknown setting {sorted(values)[0]}")
         return cls(app, source_path, signer)
 
 

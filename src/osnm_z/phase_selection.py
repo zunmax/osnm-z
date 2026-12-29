@@ -15,6 +15,7 @@ from .opensea_protocol import (
     EligibleMinterRelation,
     StageEligibility,
     StageMetadata,
+    parse_stage_time,
 )
 from .scheduling import NANOSECONDS_PER_SECOND, parse_rfc3339_ns, utc_now_ns
 from .terminal import PhaseOption
@@ -35,22 +36,11 @@ class WalletEligibility:
     is_unknown: bool = False
 
 
-def validate_stage_windows(metadata: CollectionMetadata) -> None:
-    for stage in metadata.stages:
-        stage_window(stage)
-
-
 def stage_window(stage: StageMetadata) -> PhaseWindow:
-    try:
-        starts_at = (
-            parse_rfc3339_ns(stage.start_time) // NANOSECONDS_PER_SECOND if stage.start_time else 0
-        )
-        ends_at = (
-            parse_rfc3339_ns(stage.end_time) // NANOSECONDS_PER_SECOND if stage.end_time else None
-        )
-        return PhaseWindow(starts_at, ends_at)
-    except (OverflowError, ValueError) as error:
-        raise MintError("selected stage has an invalid or incompatible time window") from error
+    return PhaseWindow(
+        parse_stage_time(stage.start_time) if stage.start_time else 0,
+        parse_stage_time(stage.end_time) if stage.end_time else None,
+    )
 
 
 def stage_start_nanoseconds(stage: StageMetadata) -> int:
@@ -58,10 +48,7 @@ def stage_start_nanoseconds(stage: StageMetadata) -> int:
 
 
 def current_unix_timestamp() -> int:
-    timestamp = utc_now_ns() // NANOSECONDS_PER_SECOND
-    if timestamp < 0:
-        raise MintError("selected stage has an invalid or incompatible time window")
-    return timestamp
+    return utc_now_ns() // NANOSECONDS_PER_SECOND
 
 
 def stage_name(stage: StageMetadata) -> str:

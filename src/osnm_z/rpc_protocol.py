@@ -190,7 +190,6 @@ def failed_submission_disposition(error: ChainError) -> SubmissionDisposition:
                 "exceeds block gas limit",
                 "invalid sender",
                 "transaction underpriced",
-                "replacement transaction underpriced",
                 "max fee per gas less than block base fee",
                 "tip above fee cap",
             )
@@ -259,10 +258,9 @@ def decode_fee_inputs(block: object, priority: object) -> FeeEstimate:
             raise ChainError("RPC endpoint does not expose an EIP-1559 base fee")
         raise invalid_rpc_response()
     try:
-        parse_json_rpc_quantity(block["timestamp"], 64)
         base_fee = parse_json_rpc_quantity(block["baseFeePerGas"], 256)
         priority_fee = parse_json_rpc_quantity(priority, 256)
-    except (KeyError, TypeError, ValueError) as error:
+    except ValueError as error:
         raise invalid_rpc_response() from error
     maximum = base_fee * 2 + priority_fee
     if maximum > UINT256_MAX:

@@ -37,7 +37,7 @@ def ensure_single_wallet_funding(
 
 
 async def retry_wallet_balance(
-    gateway: ChainGateway, chain: ChainConfig, wallet: str, deadline_ns: int | None = None
+    gateway: ChainGateway, chain: ChainConfig, wallet: str, deadline_ns: int
 ) -> int:
     """Refresh the funding balance within its recovery window."""
     return await _retry_wallet_read(
@@ -54,7 +54,7 @@ async def retry_wallet_launch_snapshot(
     wallet: str,
     fees: FeesConfig,
     *,
-    deadline_ns: int | None = None,
+    deadline_ns: int,
 ) -> WalletSnapshot:
     """Refresh balance, nonce, and fees before the submission cutoff."""
     return await _retry_wallet_read(
@@ -71,18 +71,11 @@ async def _retry_wallet_read[T](
     label: str,
     wallet: str,
     operation: Callable[[float], Awaitable[T]],
-    deadline_ns: int | None,
+    deadline_ns: int,
 ) -> T:
     last_error: ChainError | None = None
     attempt = 0
-    while deadline_ns is not None or attempt < len(SINGLE_RPC_WARMUP_TIMEOUT_SECONDS):
-        remaining = (
-            SINGLE_RPC_WARMUP_TIMEOUT_SECONDS[-1]
-            if deadline_ns is None
-            else (deadline_ns - utc_now_ns()) / NANOSECONDS_PER_SECOND
-        )
-        if remaining <= 0:
-            break
+    while (remaining := (deadline_ns - utc_now_ns()) / NANOSECONDS_PER_SECOND) > 0:
         timeout = min(
             SINGLE_RPC_WARMUP_TIMEOUT_SECONDS[
                 min(attempt, len(SINGLE_RPC_WARMUP_TIMEOUT_SECONDS) - 1)
@@ -97,22 +90,12 @@ async def _retry_wallet_read[T](
             last_error = ChainError(f"{label} request timed out")
         except ChainError as error:
             last_error = error
-        can_retry = (
-            utc_now_ns() < deadline_ns
-            if deadline_ns is not None
-            else attempt < len(SINGLE_RPC_WARMUP_TIMEOUT_SECONDS)
+        retry_delay = min(
+            WALLET_RPC_RETRY_BASE_DELAY_SECONDS * 2 ** (attempt - 1),
+            WALLET_RPC_RETRY_MAX_DELAY_SECONDS,
+            (deadline_ns - utc_now_ns()) / NANOSECONDS_PER_SECOND,
         )
-        if can_retry:
+        if retry_delay > 0:
             logging.warn(f"{label} attempt {attempt} failed: {last_error}")
-            retry_delay = min(
-                WALLET_RPC_RETRY_BASE_DELAY_SECONDS * 2 ** (attempt - 1),
-                WALLET_RPC_RETRY_MAX_DELAY_SECONDS,
-            )
-            if deadline_ns is not None:
-                retry_delay = min(
-                    retry_delay,
-                    max(0.0, (deadline_ns - utc_now_ns()) / NANOSECONDS_PER_SECOND),
-                )
-            if retry_delay > 0:
-                await asyncio.sleep(retry_delay)
+            await asyncio.sleep(retry_delay)
     raise last_error or ChainError(f"{label} recovery window elapsed for {wallet}")

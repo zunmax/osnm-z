@@ -19,8 +19,8 @@ and receives the NFTs.
 
 > The sections below cover the major operating systems and commonly used terminals:
 > Windows with PowerShell or Command Prompt, Linux with Bash, and macOS with Zsh or
-> Bash. Follow the section for your operating system and terminal, completing each
-> step in order.
+> Bash. **Click the ▶ icon next to your operating system and terminal to expand its
+> steps**, then complete each step in order.
 >
 > <details>
 > <summary><b>Windows, PowerShell</b></summary>

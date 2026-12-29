@@ -346,6 +346,8 @@ uv run --frozen osnm-z mint
 1. Enter an OpenSea collection slug, collection or mint URL, or NFT contract address.
 2. Choose one eligible phase using its displayed option number. If the collection
    has only one phase and it is selectable, the tool selects it automatically.
+   `ineligible` is OpenSea's answer for your wallet. `eligibility unknown` means the
+   check did not complete; read the warning above the list and run the command again.
 3. Enter the quantity, or press Enter for one NFT.
 4. Keep the tool running while it prepares, waits for the selected phase if needed,
    submits, and checks the transaction receipt.

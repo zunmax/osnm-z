@@ -33,6 +33,7 @@ class WalletEligibility:
     is_eligible: bool
     evidence: EligibilityEvidence | None = None
     requires_wallet_switch: bool = False
+    is_unknown: bool = False
 
 
 def validate_stage_windows(metadata: CollectionMetadata) -> None:
@@ -121,7 +122,7 @@ def assess_wallet_eligibility(stage: StageEligibility) -> WalletEligibility:
         return WalletEligibility(False, requires_wallet_switch=True)
     if stage.is_eligible:
         return WalletEligibility(True, EligibilityEvidence.OPENSEA_RESPONSE)
-    return WalletEligibility(False)
+    return WalletEligibility(False, is_unknown=stage.is_eligible is None)
 
 
 def eligibility_label(assessment: WalletEligibility) -> str:
@@ -131,6 +132,8 @@ def eligibility_label(assessment: WalletEligibility) -> str:
         return "requires eligible linked wallet"
     if assessment.evidence is EligibilityEvidence.OPENSEA_RESPONSE:
         return "eligible"
+    if assessment.is_unknown:
+        return "eligibility unknown"
     return "ineligible"
 
 
@@ -215,7 +218,7 @@ def public_only_eligibility(metadata: CollectionMetadata) -> EligibilitySnapshot
                 stage.kind,
                 stage.stage_type,
                 stage.stage_index,
-                stage.stage_type == "PUBLIC_SALE",
+                True if stage.stage_type == "PUBLIC_SALE" else None,
                 None,
                 stage.max_total_mintable_by_wallet,
                 None,

@@ -254,41 +254,22 @@ def classify_graphql_errors(errors: list[object]) -> ProtocolError:
                     codes.add(code.upper())
         if codes & {"RATE_LIMITED", "TOO_MANY_REQUESTS"}:
             return ProtocolError(ErrorKind.RATE_LIMITED)
-        if codes & {"UNAUTHENTICATED", "AUTHENTICATION_REQUIRED", "NOT_AUTHENTICATED"}:
-            return ProtocolError(ErrorKind.AUTHENTICATION_REQUIRED)
         if "can not perform trading operations" in message or (
             "cannot perform trading operations" in message
         ):
             return ProtocolError(ErrorKind.ACCOUNT_CANNOT_TRADE)
+        if codes & {
+            "UNAUTHENTICATED",
+            "UNAUTHORIZED",
+            "AUTHENTICATION_REQUIRED",
+            "NOT_AUTHENTICATED",
+        }:
+            return ProtocolError(ErrorKind.AUTHENTICATION_REQUIRED)
         if "not authenticated" in message or "authentication" in message:
             return ProtocolError(ErrorKind.AUTHENTICATION_REQUIRED)
         if "rate limit" in message or "too many requests" in message:
             return ProtocolError(ErrorKind.RATE_LIMITED)
     return ProtocolError(ErrorKind.COMPATIBILITY)
-
-
-def should_retry_without_persisted_query(envelope: dict[str, Any]) -> bool:
-    errors = envelope.get("errors", [])
-    if not isinstance(errors, list):
-        raise ProtocolError(ErrorKind.COMPATIBILITY)
-    for value in errors:
-        if not isinstance(value, dict):
-            continue
-        message = value.get("message")
-        if message in {
-            "PersistedQueryNotFound",
-            "PersistedQueryIdInvalid",
-            "PersistedQueryNotSupported",
-        }:
-            return True
-        extensions = value.get("extensions")
-        if isinstance(extensions, dict):
-            if extensions.get("code") in {
-                "PERSISTED_QUERY_NOT_FOUND",
-                "PERSISTED_QUERY_NOT_SUPPORTED",
-            }:
-                return True
-    return False
 
 
 def graphql_data(envelope: dict[str, Any]) -> Any:

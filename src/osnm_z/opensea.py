@@ -40,16 +40,12 @@ from .opensea_protocol import (
     graphql_data,
     is_retryable_request_error,
     matching_collection_slug,
-    should_retry_without_persisted_query,
     validate_authentication_response,
     validate_slug,
 )
 from .signing import WalletSigner, WalletSignerError
 
 CONNECTED_ACCOUNT_HINT_COOKIE = "connected-account-server-hint"
-ELIGIBILITY_PERSISTED_QUERY_HASH = (
-    "b847627a1d94d694a9e69fd97f94ddccff0d4fb0f4936d5037fe608e000614f6"
-)
 NONCE_RESPONSE_LIMIT = 4 * 1024
 AUTH_RESPONSE_LIMIT = 64 * 1024
 GRAPHQL_RESPONSE_LIMIT = 2 * 1024 * 1024
@@ -469,6 +465,7 @@ class WalletOpenSeaClient:
             "accept": "application/json",
             "origin": self._origin(),
             "referer": referer,
+            "x-app-id": self._app_id,
         }
         request_timeout = (
             self._eligibility_timeout
@@ -477,63 +474,17 @@ class WalletOpenSeaClient:
             if operation_name == "MintActionTimelineQuery"
             else None
         )
-        if operation_name == "DropEligibilityQuery":
-            response = await self._send(
-                self._graphql_url,
-                method="GET",
-                headers=headers,
-                params={
-                    "app_id": self._app_id,
-                    "operationName": operation_name,
-                    "variables": orjson.dumps(variables).decode(),
-                    "extensions": orjson.dumps(
-                        {
-                            "persistedQuery": {
-                                "sha256Hash": ELIGIBILITY_PERSISTED_QUERY_HASH,
-                                "version": 1,
-                            }
-                        },
-                    ).decode(),
-                },
-                request_timeout=request_timeout,
-            )
-            envelope = await self._read_graphql_envelope(response)
-            if should_retry_without_persisted_query(envelope):
-                response = await self._send_graphql_post(
-                    operation_name,
-                    query,
-                    variables,
-                    headers,
-                    request_timeout,
-                )
-                envelope = await self._read_graphql_envelope(response)
-        else:
-            response = await self._send_graphql_post(
-                operation_name, query, variables, headers, request_timeout
-            )
-            envelope = await self._read_graphql_envelope(response)
-        return graphql_data(envelope)
-
-    async def _send_graphql_post(
-        self,
-        operation_name: str,
-        query: str,
-        variables: dict[str, object],
-        headers: dict[str, str],
-        request_timeout: float | None,
-    ) -> httpx.Response:
-        post_headers = {**headers, "x-app-id": self._app_id}
-        body: dict[str, object] = {
-            "operationName": operation_name,
-            "query": query,
-            "variables": variables,
-        }
-        return await self._send(
+        response = await self._send(
             self._graphql_url,
-            headers=post_headers,
-            body=body,
+            headers=headers,
+            body={
+                "operationName": operation_name,
+                "query": query,
+                "variables": variables,
+            },
             request_timeout=request_timeout,
         )
+        return graphql_data(await self._read_graphql_envelope(response))
 
     async def _read_graphql_envelope(self, response: httpx.Response) -> dict[str, Any]:
         try:
@@ -553,9 +504,7 @@ class WalletOpenSeaClient:
         url: str,
         *,
         headers: dict[str, str],
-        method: str = "POST",
         body: dict[str, object] | None = None,
-        params: dict[str, str] | None = None,
         request_timeout: float | None = None,
     ) -> httpx.Response:
         request_headers = (
@@ -563,10 +512,9 @@ class WalletOpenSeaClient:
         )
         try:
             request = self._client.build_request(
-                method,
+                "POST",
                 url,
                 headers=request_headers,
-                params=params,
                 content=None if body is None else orjson.dumps(body),
                 timeout=self._client.timeout if request_timeout is None else request_timeout,
             )

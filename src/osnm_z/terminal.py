@@ -20,7 +20,7 @@ class Cancelled(TerminalError):
 
 class NoSelectablePhase(TerminalError):
     def __init__(self) -> None:
-        super().__init__("OpenSea reported no selectable phase for this wallet")
+        super().__init__("no phase can be selected for this wallet")
 
 
 @dataclass(frozen=True, slots=True)

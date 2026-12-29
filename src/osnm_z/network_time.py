@@ -7,6 +7,7 @@ import math
 import secrets
 import socket
 import struct
+import sys
 import time
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -29,6 +30,7 @@ RESYNCHRONIZE_INTERVAL_SECONDS = 300
 MINIMUM_QUERY_INTERVAL_SECONDS = 60
 SYSTEM_CLOCK_CHECK_INTERVAL_SECONDS = 10
 SYSTEM_CLOCK_CHANGE_NS = 100 * NANOSECONDS_PER_MILLISECOND
+COUNTER_DRIFT_PARTS_PER_MILLION = 100
 # Version 4 in client mode; the server copies the random transmit field into its reply.
 _NTP_REQUEST = struct.Struct("!B39x8s")
 _NTP_RESPONSE = struct.Struct("!BB2xII4x8x8sQQ")
@@ -37,7 +39,6 @@ _NTP_SERVER_MODE = 4
 _NTP_UNSYNCHRONIZED = 3
 _NTP_MAX_STRATUM = 15
 _SECONDS_FROM_1900_TO_1970 = 2_208_988_800
-_attempted_at = -math.inf
 
 
 @dataclass(frozen=True, slots=True)
@@ -46,6 +47,12 @@ class ClockSample:
 
     utc_minus_counter_ns: int
     error_ns: int
+
+
+_attempted_at = -math.inf
+_accepted_sample: ClockSample | None = None
+_accepted_at_counter_ns = 0
+_system_lead_ns = 0
 
 
 class _NtpExchange(asyncio.DatagramProtocol):
@@ -147,14 +154,43 @@ async def _query_server(host: str) -> ClockSample | None:
         return None
 
 
+def _uptime_seconds() -> float:
+    """Return monotonic time that keeps counting while the computer sleeps."""
+    # On Linux and macOS, `time.monotonic` stops during sleep.
+    if sys.platform == "linux":
+        return time.clock_gettime(time.CLOCK_BOOTTIME)
+    elif sys.platform == "darwin":
+        return time.clock_gettime(time.CLOCK_MONOTONIC)
+    else:
+        return time.monotonic()
+
+
+def _is_accepted_sample_better(sample: ClockSample) -> bool:
+    """Return whether the clock in use agrees with this sample and is more precise."""
+    if _accepted_sample is None:
+        return False
+    elapsed_ns = time.perf_counter_ns() - _accepted_at_counter_ns
+    accepted_error_ns = (
+        _accepted_sample.error_ns + elapsed_ns * COUNTER_DRIFT_PARTS_PER_MILLION // 1_000_000
+    )
+    difference_ns = abs(sample.utc_minus_counter_ns - _accepted_sample.utc_minus_counter_ns)
+    return (
+        accepted_error_ns < sample.error_ns and difference_ns <= accepted_error_ns + sample.error_ns
+    )
+
+
 async def _synchronize() -> bool:
-    global _attempted_at
-    _attempted_at = time.monotonic()
+    global _accepted_at_counter_ns, _accepted_sample, _attempted_at, _system_lead_ns
+    _attempted_at = _uptime_seconds()
     answers = await asyncio.gather(*(_query_server(host) for host in NTP_SERVERS))
     sample = select_agreed_sample([answer for answer in answers if answer is not None])
     if sample is None:
         return False
-    set_utc_reference(sample.utc_minus_counter_ns)
+    if not _is_accepted_sample_better(sample):
+        _accepted_sample = sample
+        _accepted_at_counter_ns = time.perf_counter_ns()
+        set_utc_reference(sample.utc_minus_counter_ns)
+    _system_lead_ns = time.time_ns() - utc_now_ns()
     return True
 
 
@@ -170,19 +206,24 @@ async def synchronize_utc() -> None:
     )
 
 
+async def refresh_utc() -> None:
+    """Read network time again unless the last attempt was less than a minute ago."""
+    if _uptime_seconds() - _attempted_at >= MINIMUM_QUERY_INTERVAL_SECONDS:
+        await _synchronize()
+
+
 async def _keep_synchronized() -> None:
     """Read network time again regularly, and soon after the system clock moves against it.
 
     The performance counter can stop while a computer sleeps, which looks like such a move.
     """
-    system_lead_ns = time.time_ns() - utc_now_ns()
     while True:
         await asyncio.sleep(SYSTEM_CLOCK_CHECK_INTERVAL_SECONDS)
-        changed_ns = abs(time.time_ns() - utc_now_ns() - system_lead_ns)
+        changed_ns = abs(time.time_ns() - utc_now_ns() - _system_lead_ns)
         is_urgent = changed_ns >= SYSTEM_CLOCK_CHANGE_NS or not is_network_utc()
         interval = MINIMUM_QUERY_INTERVAL_SECONDS if is_urgent else RESYNCHRONIZE_INTERVAL_SECONDS
-        if time.monotonic() - _attempted_at >= interval and await _synchronize():
-            system_lead_ns = time.time_ns() - utc_now_ns()
+        if _uptime_seconds() - _attempted_at >= interval:
+            await _synchronize()
 
 
 async def wait_until_utc_synchronized(target_utc_ns: int) -> None:
@@ -198,5 +239,4 @@ async def wait_until_utc_synchronized(target_utc_ns: int) -> None:
     finally:
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
-    if time.monotonic() - _attempted_at >= MINIMUM_QUERY_INTERVAL_SECONDS:
-        await _synchronize()
+    await refresh_utc()

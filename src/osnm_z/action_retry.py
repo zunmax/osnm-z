@@ -39,14 +39,17 @@ def private_action_retry_message(disposition: PrivateActionRetryDisposition) -> 
 
 async def retry_committed_operation[T](
     label: str,
-    operation: Callable[[], Awaitable[T]],
+    operation: Callable[[float], Awaitable[T]],
     phase_ends_at: int | None,
     configured_attempts: int,
     retry_interval_ms: int,
     *,
     recovery_deadline_ns: int | None = None,
 ) -> T:
-    """Use the recovery deadline when supplied; otherwise use the attempt budget."""
+    """Use the recovery deadline when supplied; otherwise use the attempt budget.
+
+    `operation` receives the time limit of its attempt in seconds.
+    """
     attempt = 0
     last_error: ChainError | TimeoutError | None = None
     while True:
@@ -69,7 +72,7 @@ async def retry_committed_operation[T](
         attempt += 1
         try:
             async with asyncio.timeout(timeout_seconds):
-                return await operation()
+                return await operation(timeout_seconds)
         except (ChainError, TimeoutError) as error:
             last_error = error
             if recovery_deadline_ns is None and attempt >= configured_attempts:

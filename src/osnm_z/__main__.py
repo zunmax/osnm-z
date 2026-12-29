@@ -44,6 +44,8 @@ def main() -> int:
         )
         logging.error(message)
         return 1
+    finally:
+        logging.flush()
     return 0
 
 

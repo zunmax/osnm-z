@@ -711,11 +711,10 @@ def matching_collection_slug(data: object, address: str, expected_chain_id: int)
         for value in results:
             result = _object(value, {"__typename"})
             result_address = result.get("address")
-            if result_address is None:
+            # Search results can include collections from chains with another address format.
+            if not isinstance(result_address, str) or not is_address(result_address):
                 continue
-            if result["__typename"] != "Collection" or not is_same_address(
-                _address(result_address), address
-            ):
+            if result["__typename"] != "Collection" or not is_same_address(result_address, address):
                 continue
             chain = _decode_chain(result.get("chain"), network_required=True)
             if chain[1] != expected_chain_id:
@@ -785,6 +784,7 @@ def is_retryable_request_error(error: ProtocolError) -> bool:
         ErrorKind.TRANSPORT,
         ErrorKind.RATE_LIMITED,
         ErrorKind.HTTP,
+        ErrorKind.COMPATIBILITY,
         ErrorKind.AUTHENTICATION,
         ErrorKind.AUTHENTICATION_REQUIRED,
     }

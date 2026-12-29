@@ -24,14 +24,19 @@ PRIVATE_CONNECTION_PREPARATION_LEAD_SECONDS = 10
 PRIVATE_CONNECTION_PREPARATION_TIMEOUT_SECONDS = 3.0
 PRIVATE_CALLDATA_LEAD_MS = 1_000
 # OpenSea allows five mint-data requests, then one more every four seconds.
+PRIVATE_REQUEST_BURST = 5
 PRIVATE_PREOPEN_RETRY_INTERVAL_MS = 500
 PRIVATE_RATE_LIMIT_REFILL_SECONDS = 4.0
+# The newest request may stay unanswered this long before the next one of the burst is sent.
+PRIVATE_UNANSWERED_REQUEST_SECONDS = 1
 # OpenSea can already accept a request that reaches it this long before the stage starts.
 PRIVATE_OPENING_MARGIN_MS = 75
 # OpenSea can keep answering for the previous stage shortly after the next one starts.
 PRIVATE_STAGE_SWITCH_GRACE_SECONDS = 5
 PRIVATE_RETRY_AFTER_MARGIN_SECONDS = 0.03
 PRIVATE_LAUNCH_REAUTHENTICATION_TIMEOUT_SECONDS = 3.0
+# A silent connection is replaced only when a request timeout ends before the limit around it.
+OPENSEA_REQUEST_TIMEOUT_FRACTION = 0.9
 SUBMISSION_RPC_REWARM_TIMEOUT_SECONDS = 1.0
 NONCE_REFRESH_LEAD_SECONDS = 10
 NONCE_CUTOFF_LEAD_SECONDS = 2

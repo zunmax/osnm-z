@@ -7,10 +7,13 @@ import os
 import re
 import shutil
 import sys
+import threading
 import unicodedata
 from collections.abc import Awaitable
+from contextlib import suppress
 from datetime import UTC, datetime
 from enum import Enum
+from queue import SimpleQueue
 from typing import TextIO
 
 from .scheduling import NANOSECONDS_PER_SECOND, utc_now_ns
@@ -24,6 +27,35 @@ _LOG_VALUE = re.compile(
     r"|(?<!\w)(?:T[+-])?\d+(?:\.\d+)?(?:\s*(?:wei|ms|seconds?))?(?!\w)"
 )
 _interactive_line_depth = 0
+_output_queue: SimpleQueue[tuple[TextIO, str] | threading.Event] = SimpleQueue()
+
+
+def write(text: str = "", *, stream: TextIO | None = None, end: str = "\n") -> None:
+    """Queue terminal output, so a terminal that stops accepting it cannot block the caller."""
+    _output_queue.put((stream if stream is not None else sys.stdout, f"{text}{end}"))
+
+
+def flush() -> None:
+    """Wait until all queued output is written. Call before reading input and before exit."""
+    written = threading.Event()
+    _output_queue.put(written)
+    written.wait()
+
+
+def _write_queued_output() -> None:
+    while True:
+        item = _output_queue.get()
+        if isinstance(item, threading.Event):
+            item.set()
+            continue
+        stream, text = item
+        # A closed pipe or stream must not end this thread, because flush() waits for it.
+        with suppress(OSError, ValueError):
+            stream.write(text)
+            stream.flush()
+
+
+threading.Thread(target=_write_queued_output, name="terminal-output", daemon=True).start()
 
 
 class Style(Enum):
@@ -69,7 +101,7 @@ def utc_timestamp_at_unix_ns(timestamp_ns: int) -> str:
 def section(title: str) -> None:
     """Separate related terminal messages with one blank line and a named heading."""
     _clear_interactive_line()
-    print(flush=True)
+    write()
     info(f"--- {title} ---")
 
 
@@ -83,12 +115,12 @@ def info_at_unix_ns(timestamp_ns: int, message: object) -> None:
 
 def info_at_timestamp(timestamp: str, message: object) -> None:
     _clear_interactive_line()
-    print(_render_log_line("[INFO]", Style.CYAN_BOLD, timestamp, message, sys.stdout), flush=True)
+    write(_render_log_line("[INFO]", Style.CYAN_BOLD, timestamp, message, sys.stdout))
 
 
 def input_message(message: object) -> None:
     _clear_interactive_line()
-    print(
+    write(
         _render_log_line(
             "[INPUT]",
             Style.BLUE_BOLD,
@@ -96,14 +128,13 @@ def input_message(message: object) -> None:
             message,
             sys.stdout,
             message_style=Style.MAGENTA_BOLD,
-        ),
-        flush=True,
+        )
     )
 
 
 def success(message: object) -> None:
     _clear_interactive_line()
-    print(
+    write(
         _render_log_line(
             "[INFO]",
             Style.GREEN_BOLD,
@@ -111,14 +142,13 @@ def success(message: object) -> None:
             message,
             sys.stdout,
             message_style=Style.GREEN,
-        ),
-        flush=True,
+        )
     )
 
 
 def warn(message: object) -> None:
     _clear_interactive_line()
-    print(
+    write(
         _render_log_line(
             "[WARN]",
             Style.YELLOW_BOLD,
@@ -126,15 +156,13 @@ def warn(message: object) -> None:
             message,
             sys.stdout,
             message_style=Style.YELLOW,
-        ),
-        flush=True,
+        )
     )
 
 
 def error(message: object) -> None:
     _clear_interactive_line()
-    sys.stdout.flush()
-    print(
+    write(
         _render_log_line(
             "[ERROR]",
             Style.RED_BOLD,
@@ -143,8 +171,7 @@ def error(message: object) -> None:
             sys.stderr,
             message_style=Style.RED_BOLD,
         ),
-        file=sys.stderr,
-        flush=True,
+        stream=sys.stderr,
     )
 
 
@@ -161,21 +188,19 @@ async def animate[T](
     _begin_interactive_line()
     try:
         while not task.done():
-            line = _render_log_line(
-                "[INFO]",
-                Style.CYAN_BOLD,
-                started_at,
-                _progress_message(text, countdown_utc_ns),
-                sys.stdout,
-                suffix=f" {SPINNER_FRAMES[frame_index]}",
-                max_lines=1,
-            )
-            print(
-                f"\r\x1b[2K{line}",
-                end="",
-                flush=True,
-            )
-            frame_index = (frame_index + 1) % len(SPINNER_FRAMES)
+            # Frames would pile up while the terminal is blocked.
+            if _output_queue.empty():
+                line = _render_log_line(
+                    "[INFO]",
+                    Style.CYAN_BOLD,
+                    started_at,
+                    _progress_message(text, countdown_utc_ns),
+                    sys.stdout,
+                    suffix=f" {SPINNER_FRAMES[frame_index]}",
+                    max_lines=1,
+                )
+                write(f"\r\x1b[2K{line}", end="")
+                frame_index = (frame_index + 1) % len(SPINNER_FRAMES)
             try:
                 return await asyncio.wait_for(asyncio.shield(task), SPINNER_INTERVAL)
             except TimeoutError:
@@ -186,7 +211,7 @@ async def animate[T](
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
         _end_interactive_line()
-        print("\r\x1b[2K", end="", flush=True)
+        write("\r\x1b[2K", end="")
 
 
 def _progress_message(message: str, countdown_utc_ns: int | None) -> str:
@@ -218,7 +243,7 @@ def _end_interactive_line() -> None:
 
 def _clear_interactive_line() -> None:
     if _interactive_line_depth and sys.stdout.isatty():
-        print("\r\x1b[2K", end="", flush=True)
+        write("\r\x1b[2K", end="")
 
 
 def _single_line_message(message: object) -> str:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import signal
 import sys
 from dataclasses import dataclass
 
@@ -107,14 +108,16 @@ def _print_phase_options(options: list[PhaseOption]) -> None:
             logging.Style.GREEN_BOLD if option.is_selectable else logging.Style.RED_BOLD,
         )
         separator = logging.styled(" | ", logging.Style.DARK_GREY)
-        print("  " + separator.join((heading, stage_type, state, eligibility, availability)))
-        print(
+        logging.write(
+            "  " + separator.join((heading, stage_type, state, eligibility, availability))
+        )
+        logging.write(
             logging.styled(
                 f"      start={option.starts_at} | end={option.ends_at}",
                 logging.Style.DARK_GREY,
             )
         )
-        print()
+        logging.write()
 
 
 def _stage_type_name(stage_type: str) -> str:
@@ -151,10 +154,16 @@ def _prompt_number(label: str, maximum: int | None) -> int:
 
 
 def _prompt(label: str) -> str:
+    # On POSIX, input() resumes after Ctrl+C unless the handler raises, and asyncio's does not.
+    if sys.platform != "win32":
+        previous_handler = signal.signal(signal.SIGINT, signal.default_int_handler)
     try:
+        logging.flush()
         return input(logging.styled(label, logging.Style.GREEN_BOLD)).strip()
     except (EOFError, KeyboardInterrupt) as error:
         raise Cancelled from error
     finally:
+        if sys.platform != "win32":
+            signal.signal(signal.SIGINT, previous_handler)
         if not sys.stdout.isatty():
-            print(flush=True)
+            logging.write()

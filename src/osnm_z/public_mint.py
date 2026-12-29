@@ -89,6 +89,8 @@ async def resolve_public_mint_context_and_stats(
     collection: CollectionMetadata,
     wallet: str,
     seadrop_address: str,
+    *,
+    timeout_seconds: float,
 ) -> tuple[PublicMintContext, PublicMintStats]:
     """Resolve public configuration and one wallet's stats in one contract-read batch."""
     if not is_address(wallet) or is_same_address(wallet, ZERO_ADDRESS):
@@ -100,6 +102,7 @@ async def resolve_public_mint_context_and_stats(
         collection,
         seadrop_address,
         ((collection.address, stats_calldata),),
+        timeout_seconds,
     )
     stats_result = additional[0]
     if isinstance(stats_result, ChainError):
@@ -246,6 +249,7 @@ async def _resolve_public_mint_data(
     collection: CollectionMetadata,
     seadrop_address: str,
     additional_calls: tuple[tuple[str, bytes], ...],
+    timeout_seconds: float,
 ) -> tuple[PublicMintContext, tuple[bytes | ChainError, ...]]:
     if collection.drop_kind != "Erc721SeaDropV1":
         raise PublicMintError("collection does not use the supported ERC-721 SeaDrop contract")
@@ -255,7 +259,7 @@ async def _resolve_public_mint_data(
     target = to_checksum_address(seadrop_address)
     try:
         config, encoded_recipients, additional = await _read_public_drop_configuration(
-            gateway, chain, target, nft_argument, additional_calls
+            gateway, chain, target, nft_argument, additional_calls, timeout_seconds
         )
     except BatchReadError:
         raise
@@ -264,11 +268,15 @@ async def _resolve_public_mint_data(
             raise
         logging.warn(f"Trying the default SeaDrop contract; settings could not be read: {error}")
         target = OPENSEA_SEADROP_ADDRESS
-        config, encoded_recipients, additional = await _read_public_drop_configuration(
-            gateway, chain, target, nft_argument, additional_calls
-        )
-    if config.end_time * NANOSECONDS_PER_SECOND <= utc_now_ns():
-        raise PublicMintError("the on-chain public drop has ended")
+        try:
+            config, encoded_recipients, additional = await _read_public_drop_configuration(
+                gateway, chain, target, nft_argument, additional_calls, timeout_seconds
+            )
+            _ensure_drop_not_ended(config)
+        except PublicMintError:
+            # Only the first error describes the discovered contract, and it can be temporary.
+            raise error from None
+    _ensure_drop_not_ended(config)
     fee_recipient: str = OPENSEA_FEE_RECIPIENT
     if config.restrict_fee_recipients:
         recipients = decode_address_array(encoded_recipients, "allowed fee recipient")
@@ -285,12 +293,18 @@ async def _resolve_public_mint_data(
     return PublicMintContext(target, fee_recipient, config), additional
 
 
+def _ensure_drop_not_ended(config: PublicDropConfig) -> None:
+    if config.end_time * NANOSECONDS_PER_SECOND <= utc_now_ns():
+        raise PublicMintError("the on-chain public drop has ended")
+
+
 async def _read_public_drop_configuration(
     gateway: ChainGateway,
     chain: ChainConfig,
     target: str,
     nft_argument: bytes,
     additional_calls: tuple[tuple[str, bytes], ...],
+    timeout_seconds: float,
 ) -> tuple[PublicDropConfig, bytes, tuple[bytes | ChainError, ...]]:
     results = await gateway.contract_reads(
         chain,
@@ -299,6 +313,7 @@ async def _read_public_drop_configuration(
             (target, GET_ALLOWED_FEE_RECIPIENTS_SELECTOR + nft_argument),
             *additional_calls,
         ),
+        timeout_seconds=timeout_seconds,
     )
     public_drop = results[0]
     if isinstance(public_drop, ChainError):
@@ -319,7 +334,12 @@ async def _has_canonical_public_drop(
     try:
         async with asyncio.timeout(SEADROP_DISCOVERY_TIMEOUT_SECONDS):
             config, _, _ = await _read_public_drop_configuration(
-                gateway, chain, OPENSEA_SEADROP_ADDRESS, nft_argument, ()
+                gateway,
+                chain,
+                OPENSEA_SEADROP_ADDRESS,
+                nft_argument,
+                (),
+                SEADROP_DISCOVERY_TIMEOUT_SECONDS,
             )
     except (ChainError, PublicMintError, TimeoutError):
         return False

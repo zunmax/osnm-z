@@ -10,6 +10,7 @@ from email.utils import parsedate_to_datetime
 from typing import Any
 from urllib.parse import urljoin, urlsplit
 
+import h2.exceptions
 import httpx
 from eth_utils.address import is_address, is_same_address, to_checksum_address
 
@@ -52,6 +53,8 @@ NONCE_RESPONSE_LIMIT = 4 * 1024
 AUTH_RESPONSE_LIMIT = 64 * 1024
 GRAPHQL_RESPONSE_LIMIT = 2 * 1024 * 1024
 RETRY_AFTER_LIMIT_SECONDS = 10.0
+# HTTPX must time out first: canceling a request leaves a silent HTTP/2 connection in use.
+ACTION_TIMEOUT_MARGIN_SECONDS = 0.1
 COLLECTION_QUERY = """
 query MintCollectionMetadata($slug: String!) {
   collectionBySlug(slug: $slug) {
@@ -292,11 +295,14 @@ class WalletOpenSeaClient:
         wallet: str,
         chain_id: int,
         slug: str,
+        request_timeout_seconds: float | None = None,
     ) -> None:
         async with self._authentication_lock:
             await self._retry_request(
                 "wallet authentication",
-                lambda: self._authenticate_once(signer, wallet, chain_id, slug),
+                lambda: self._authenticate_once(
+                    signer, wallet, chain_id, slug, request_timeout_seconds
+                ),
             )
 
     async def _authenticate_once(
@@ -305,13 +311,14 @@ class WalletOpenSeaClient:
         wallet: str,
         chain_id: int,
         slug: str,
+        request_timeout: float | None,
     ) -> None:
         if chain_id <= 0 or not is_address(wallet):
             raise ProtocolError(ErrorKind.INVALID_PROTOCOL_VALUE)
         validate_slug(slug)
         self._set_connected_account_hint(wallet)
         collection_url = self._collection_url(slug)
-        nonce = await self._request_nonce(collection_url)
+        nonce = await self._request_nonce(collection_url, request_timeout)
         issued_at = (
             datetime.fromtimestamp(utc_now_ns() / NANOSECONDS_PER_SECOND, UTC)
             .isoformat(timespec="microseconds")
@@ -348,10 +355,10 @@ class WalletOpenSeaClient:
             url,
             headers={"origin": self._origin(), "referer": collection_url},
             body=body,
+            request_timeout=request_timeout,
         )
         try:
-            if not response.is_success:
-                raise ProtocolError(ErrorKind.AUTHENTICATION, response.status_code)
+            _validate_authentication_status(response)
             try:
                 response_body = await _read_limited_body(response, AUTH_RESPONSE_LIMIT)
             except _BodyReadError as error:
@@ -383,6 +390,7 @@ class WalletOpenSeaClient:
             ELIGIBILITY_QUERY,
             {"address": wallet.lower(), "collectionSlug": slug},
             slug,
+            self._eligibility_timeout,
         )
         return decode_eligibility(data, wallet)
 
@@ -393,18 +401,19 @@ class WalletOpenSeaClient:
         quantity: int,
     ) -> MintTransactionAction:
         try:
-            async with asyncio.timeout(self._action_timeout):
+            async with asyncio.timeout(self._action_timeout + ACTION_TIMEOUT_MARGIN_SECONDS):
                 return await self._mint_action(collection, wallet, quantity)
         except TimeoutError as error:
             raise ProtocolError(ErrorKind.TRANSPORT) from error
 
-    async def warm_mint_data_connection(self, slug: str) -> None:
+    async def warm_mint_data_connection(self, slug: str, request_timeout_seconds: float) -> None:
         """Contact the GraphQL origin once without requesting wallet or mint data."""
         await self._graphql(
             "MintConnectionPreparation",
             "query MintConnectionPreparation { __typename }",
             {},
             slug,
+            request_timeout_seconds,
         )
 
     async def _mint_action(
@@ -443,17 +452,18 @@ class WalletOpenSeaClient:
             MINT_ACTION_QUERY,
             variables,
             collection.slug,
+            self._action_timeout,
         )
         return decode_mint_action(data)
 
-    async def _request_nonce(self, referer: str) -> str:
+    async def _request_nonce(self, referer: str, request_timeout: float | None) -> str:
         response = await self._send(
             urljoin(self._site_url, "/__api/auth/siwe/nonce"),
             headers={"origin": self._origin(), "referer": referer},
+            request_timeout=request_timeout,
         )
         try:
-            if not response.is_success:
-                raise ProtocolError(ErrorKind.AUTHENTICATION, response.status_code)
+            _validate_authentication_status(response)
             try:
                 body = await _read_limited_body(response, NONCE_RESPONSE_LIMIT)
             except _BodyReadError as error:
@@ -470,6 +480,7 @@ class WalletOpenSeaClient:
         query: str,
         variables: dict[str, object],
         slug: str,
+        request_timeout: float | None = None,
     ) -> Any:
         referer = self._collection_url(slug)
         headers = {
@@ -478,13 +489,6 @@ class WalletOpenSeaClient:
             "referer": referer,
             "x-app-id": self._app_id,
         }
-        request_timeout = (
-            self._eligibility_timeout
-            if operation_name == "DropEligibilityQuery"
-            else self._action_timeout
-            if operation_name == "MintActionTimelineQuery"
-            else None
-        )
         response = await self._send(
             self._graphql_url,
             headers=headers,
@@ -623,6 +627,9 @@ async def _read_limited_body(response: httpx.Response, limit: int) -> bytes:
             body.extend(chunk)
     except httpx.HTTPError as error:
         raise _BodyReadError from error
+    except h2.exceptions.ProtocolError as error:
+        # HTTPX does not convert the error of a connection that the server closes mid-body.
+        raise _BodyReadError from httpx.RemoteProtocolError(str(error))
     return bytes(body)
 
 
@@ -632,6 +639,13 @@ def _retry_after_seconds(response: httpx.Response) -> float | None:
     except (KeyError, ValueError):
         return None
     return min(seconds, RETRY_AFTER_LIMIT_SECONDS) if seconds >= 0 else None
+
+
+def _validate_authentication_status(response: httpx.Response) -> None:
+    if not response.is_success:
+        error = ProtocolError(ErrorKind.AUTHENTICATION, response.status_code)
+        error.retry_after_seconds = _retry_after_seconds(response)
+        raise error
 
 
 def _validate_http_response(response: httpx.Response) -> None:

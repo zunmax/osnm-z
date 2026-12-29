@@ -12,11 +12,12 @@ from .config import AppConfig, LoadedConfig
 from .errors import MintError
 from .execution import MintExecutionContext, execute_mint_phase
 from .fee import configured_fee_estimate
+from .keep_awake import keep_awake
 from .launch_timing import (
     ensure_mint_not_expired,
     is_future_phase,
 )
-from .network_time import synchronize_utc
+from .network_time import refresh_utc, synchronize_utc
 from .opensea import WalletOpenSeaClient
 from .opensea_protocol import EligibilitySnapshot, ProtocolError, parse_collection_locator
 from .phase_selection import (
@@ -142,6 +143,8 @@ async def run_mint(config: AppConfig, signer: WalletSigner) -> None:
         stage = metadata.stages[selected]
         validate_mint_limits(metadata, stage, eligibility, quantity)
         phase = stage_window(stage)
+        if is_future_phase(phase.starts_at):
+            await refresh_utc()
         if stage.stage_type != "PUBLIC_SALE":
             ensure_mint_not_expired(phase.ends_at)
         selected_stage_name = stage_name(stage)
@@ -158,6 +161,7 @@ async def run_mint(config: AppConfig, signer: WalletSigner) -> None:
                     metadata,
                 ),
             )
+        await stack.enter_async_context(keep_awake())
         outcome = await execute_mint_phase(
             MintExecutionContext(
                 config=config,

@@ -6,6 +6,7 @@ import asyncio
 from collections.abc import Sequence
 from typing import Any
 
+import h2.exceptions
 import httpx
 from eth_abi import decode, encode  # type: ignore[attr-defined]
 from eth_abi.exceptions import DecodingError
@@ -33,6 +34,7 @@ from .rpc_protocol import (
     failed_submission_disposition,
     invalid_rpc_response,
     is_already_known,
+    is_nonce_too_low,
     is_transaction_hash,
     parse_hex_bytes,
     parse_json_rpc_quantity,
@@ -44,10 +46,14 @@ from .transaction import SignedTransaction
 
 RPC_RESPONSE_LIMIT = 1024 * 1024
 RPC_BATCH_MAX_CALLS = 250
+# httpcore drops an unresponsive HTTP/2 connection only when the HTTP timeout expires; a request
+# cancelled by asyncio.timeout leaves it in the pool, so the HTTP timeout must be the shorter one.
+RPC_HTTP_TIMEOUT_FRACTION = 0.9
 WALLET_SNAPSHOT_MAX_ATTEMPTS = 2
 SINGLE_RPC_WARMUP_TIMEOUT_SECONDS = (3.0, 4.0, 5.0, 6.0, 7.0)
 SUBMISSION_ATTEMPT_TIMEOUT_SECONDS = 3.0
-SUBMISSION_RETRY_DELAYS_SECONDS = (0.05, 0.2, 0.5, 1.0)
+SUBMISSION_RETRY_DELAYS_SECONDS = (0.05, 0.2, 0.5, 1.0, 1.0, 2.0, 2.0, 3.0)
+SUBMISSION_RETRY_WINDOW_SECONDS = 10.0
 MULTICALL3_ADDRESS = to_checksum_address("0xcA11bde05977b3631167028862bE2a173976CA11")
 MULTICALL3_AGGREGATE3_SELECTOR = bytes.fromhex("82ad56cb")
 
@@ -255,12 +261,15 @@ class ChainGateway:
         config: ChainConfig,
         target: str,
         calldata: bytes,
+        *,
+        timeout_seconds: float | None = None,
     ) -> bytes:
         if not is_address(target) or not calldata:
             raise invalid_rpc_response()
         result = await self._request(
             config.rpc_url,
             *contract_call_request(to_checksum_address(target), calldata),
+            timeout_seconds=timeout_seconds,
         )
         try:
             return parse_hex_bytes(result)
@@ -271,13 +280,15 @@ class ChainGateway:
         self,
         config: ChainConfig,
         calls: Sequence[tuple[str, bytes]],
+        *,
+        timeout_seconds: float | None = None,
     ) -> tuple[bytes | ChainError, ...]:
         """Execute independent latest-state calls through Multicall3, with RPC batch fallback."""
         validated = validate_contract_calls(calls)
         cache_key = (config.chain_id, config.rpc_url)
         if self._multicall_available.get(cache_key, True):
             try:
-                values = await self._multicall3(config, validated)
+                values = await self._multicall3(config, validated, timeout_seconds=timeout_seconds)
                 self._multicall_available[cache_key] = True
                 failed = [
                     index for index, value in enumerate(values) if isinstance(value, ChainError)
@@ -285,7 +296,9 @@ class ChainGateway:
                 if not failed:
                     return values
                 detailed = await self._rpc_contract_reads(
-                    config, tuple(validated[index] for index in failed)
+                    config,
+                    tuple(validated[index] for index in failed),
+                    timeout_seconds=timeout_seconds,
                 )
                 merged = list(values)
                 for index, value in zip(failed, detailed, strict=True):
@@ -294,13 +307,15 @@ class ChainGateway:
             except ChainError as error:
                 if isinstance(error, (RpcResponseError, _MulticallUnavailable)):
                     self._multicall_available[cache_key] = False
-        return await self._rpc_contract_reads(config, validated)
+        return await self._rpc_contract_reads(config, validated, timeout_seconds=timeout_seconds)
 
     async def send_raw_transaction(self, config: ChainConfig, signed: SignedTransaction) -> str:
-        """Send one signed transaction, repeating the same bytes until the RPC accepts them.
+        """Send one signed transaction, repeating the same bytes for a limited time if needed.
 
         Every attempt has the same hash and nonce, so the chain can include it only once.
         """
+        loop = asyncio.get_running_loop()
+        retry_deadline = loop.time() + SUBMISSION_RETRY_WINDOW_SECONDS
         first_uncertain_error: ChainError | None = None
         try:
             for retry_delay in (*SUBMISSION_RETRY_DELAYS_SECONDS, None):
@@ -325,9 +340,13 @@ class ChainGateway:
                             raise TransactionSubmissionError(str(error), disposition) from error
                         break
                     first_uncertain_error = first_uncertain_error or error
-                if retry_delay is not None:
-                    logging.warn("The RPC did not confirm the send; repeating it.")
-                    await asyncio.sleep(retry_delay)
+                    if is_nonce_too_low(error):
+                        break
+                remaining = retry_deadline - loop.time()
+                if retry_delay is None or remaining <= 0:
+                    break
+                logging.warn("The RPC did not confirm the send; repeating it.")
+                await asyncio.sleep(min(retry_delay, remaining))
         except asyncio.CancelledError:
             logging.warn(f"Submission interrupted; check {signed.hash_hex} before retrying.")
             raise
@@ -415,12 +434,16 @@ class ChainGateway:
         self,
         config: ChainConfig,
         calls: tuple[tuple[str, bytes], ...],
+        *,
+        timeout_seconds: float | None = None,
     ) -> tuple[bytes | ChainError, ...]:
         payload = MULTICALL3_AGGREGATE3_SELECTOR + encode(
             ["(address,bool,bytes)[]"],
             [[(target, True, calldata) for target, calldata in calls]],
         )
-        encoded = await self.contract_call(config, MULTICALL3_ADDRESS, payload)
+        encoded = await self.contract_call(
+            config, MULTICALL3_ADDRESS, payload, timeout_seconds=timeout_seconds
+        )
         try:
             decoded = decode(["(bool,bytes)[]"], encoded)[0]
             if len(decoded) != len(calls):
@@ -438,10 +461,13 @@ class ChainGateway:
         self,
         config: ChainConfig,
         calls: tuple[tuple[str, bytes], ...],
+        *,
+        timeout_seconds: float | None = None,
     ) -> tuple[bytes | ChainError, ...]:
         raw = await self._batch_results(
             config.rpc_url,
             tuple(contract_call_request(target, calldata) for target, calldata in calls),
+            timeout_seconds=timeout_seconds,
         )
         decoded: list[bytes | ChainError] = []
         for value in raw:
@@ -608,7 +634,7 @@ class ChainGateway:
                 endpoint,
                 content=encode_json(payload),
                 headers={"content-type": "application/json"},
-                timeout=request_budget,
+                timeout=request_budget * RPC_HTTP_TIMEOUT_FRACTION,
             )
             limiter = (
                 self._submission_limiter if _is_submission_payload(payload) else self._read_limiter
@@ -635,7 +661,8 @@ class ChainGateway:
                     await response.aclose()
         except TimeoutError as error:
             raise ChainError("RPC endpoint request exceeded its total timeout") from error
-        except (httpx.HTTPError, OSError) as error:
+        # httpcore passes h2 errors through unconverted while the response body is being read.
+        except (httpx.HTTPError, h2.exceptions.ProtocolError, OSError) as error:
             raise ChainError("connection to the RPC endpoint failed") from error
 
 

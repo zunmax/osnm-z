@@ -175,13 +175,20 @@ def validate_returned_transaction_hash(
         raise ChainError("RPC endpoint returned a transaction hash that differs from local signing")
 
 
+def is_nonce_too_low(error: ChainError) -> bool:
+    return (
+        isinstance(error, RpcResponseError)
+        and "nonce too low" in (error.provider_message or "").lower()
+    )
+
+
 def failed_submission_disposition(error: ChainError) -> SubmissionDisposition:
+    # A low nonce may mean this transaction has already been mined.
+    if is_nonce_too_low(error):
+        return SubmissionDisposition.POSSIBLY_SUBMITTED
     if isinstance(error, RpcResponseError):
         message = (error.provider_message or "").lower()
-        # A low nonce may mean this transaction has already been mined.
-        if "nonce too low" in message:
-            return SubmissionDisposition.POSSIBLY_SUBMITTED
-        if error.code in {-32_600, -32_601, -32_602, -32_003} or any(
+        if error.code in {-32_600, -32_601, -32_602} or any(
             reason in message
             for reason in (
                 "insufficient funds",

@@ -21,6 +21,7 @@ from .domain import PhaseWindow
 from .errors import MintError
 from .fee import configured_fee_estimate, initial_transaction_fees
 from .launch_timing import (
+    OPENSEA_REQUEST_TIMEOUT_FRACTION,
     PRIVATE_CALLDATA_LEAD_MS,
     PRIVATE_CONNECTION_PREPARATION_LEAD_SECONDS,
     PRIVATE_CONNECTION_PREPARATION_TIMEOUT_SECONDS,
@@ -29,7 +30,9 @@ from .launch_timing import (
     PRIVATE_PREPARATION_LEAD_SECONDS,
     PRIVATE_RATE_LIMIT_REFILL_SECONDS,
     PRIVATE_REAUTHENTICATION_LEAD_SECONDS,
+    PRIVATE_REQUEST_BURST,
     PRIVATE_STAGE_SWITCH_GRACE_SECONDS,
+    PRIVATE_UNANSWERED_REQUEST_SECONDS,
     deadline_before,
     ensure_mint_not_expired,
     funding_check_deadline,
@@ -212,7 +215,7 @@ async def _run_mint_launch(context: MintExecutionContext) -> TransactionExecutio
             )
         snapshot = await retry_committed_operation(
             f"Preparing {selected_stage_name}",
-            lambda: prepare_single_wallet_launch(context, wallet),
+            lambda timeout: prepare_single_wallet_launch(context, wallet, timeout),
             context.phase.ends_at,
             context.config.opensea.attempts,
             context.config.opensea.retry_interval_ms,
@@ -224,9 +227,12 @@ async def _run_mint_launch(context: MintExecutionContext) -> TransactionExecutio
     preparation = "public mint" if is_public else "wallet and RPC"
     logging.success(f"Initial {preparation} preparation complete for {selected_stage_name}.")
     shown_mint_value = action.value if is_public else snapshot.maximum_mint_value
-    if shown_mint_value is None:
+    opensea_price = (
+        context.selected_stage.native_price_wei if is_public else snapshot.maximum_mint_value
+    )
+    if opensea_price is None:
         logging.warn("OpenSea did not supply a mint price, so the price cannot be checked.")
-    else:
+    if shown_mint_value is not None:
         logging.info(f"Mint price before gas: {from_wei(shown_mint_value, 'ether'):f} native coin.")
     submission_context = SubmissionContext(
         config=context.config,
@@ -321,6 +327,11 @@ async def _run_mint_launch(context: MintExecutionContext) -> TransactionExecutio
                     wallet,
                     context.quantity,
                 )
+                if shown_mint_value is not None and action.value > shown_mint_value:
+                    raise MintError(
+                        "the on-chain mint price is now higher than the price shown; "
+                        "nothing was sent"
+                    )
             if prepared is not None:
                 refreshed_fees = initial_transaction_fees(
                     context.config.fees, inputs.fee_estimate, scheduled=True
@@ -431,12 +442,13 @@ async def _refresh_launch_data(
         wallet_refresh,
         retry_committed_operation(
             "Public mint settings refresh",
-            lambda: resolve_public_mint_context_and_stats(
+            lambda timeout: resolve_public_mint_context_and_stats(
                 context.gateway,
                 context.chain,
                 context.metadata,
                 wallet,
                 _require_public_mint_target(context),
+                timeout_seconds=timeout,
             ),
             public_ends_at,
             context.config.opensea.attempts,
@@ -449,7 +461,7 @@ async def _refresh_launch_data(
 
 
 async def prepare_single_wallet_launch(
-    context: MintExecutionContext, wallet: str
+    context: MintExecutionContext, wallet: str, timeout_seconds: float
 ) -> PrivateMintLaunchSnapshot:
     stage_eligibility = matching_eligibility_stage(context.eligibility, context.selected_stage)
     native_price, price_chain = effective_native_mint_price(
@@ -464,6 +476,7 @@ async def prepare_single_wallet_launch(
         context.chain,
         wallet,
         configured_fee_estimate(context.config.fees),
+        timeout_seconds,
     )
     return PrivateMintLaunchSnapshot(
         wallet_snapshot.submission_inputs,
@@ -482,10 +495,11 @@ async def prepare_single_public_launch(
     wallet_snapshot, public_data = await gather_fail_fast(
         retry_committed_operation(
             "Public mint wallet preparation",
-            lambda: context.gateway.wallet_snapshot(
+            lambda timeout: context.gateway.wallet_snapshot(
                 context.chain,
                 wallet,
                 configured_fee_estimate(context.config.fees),
+                timeout,
             ),
             None,
             context.config.opensea.attempts,
@@ -493,12 +507,13 @@ async def prepare_single_public_launch(
         ),
         retry_committed_operation(
             "Public mint settings",
-            lambda: resolve_public_mint_context_and_stats(
+            lambda timeout: resolve_public_mint_context_and_stats(
                 context.gateway,
                 context.chain,
                 context.metadata,
                 wallet,
                 public_mint_target,
+                timeout_seconds=timeout,
             ),
             None,
             context.config.opensea.attempts,
@@ -577,14 +592,29 @@ async def _first_selected_stage_action(
     last_error = MintError(f"OpenSea did not return mint data for {selected_name}")
     sign_in: asyncio.Task[bool] | None = None
     sign_in_ended_ns = 0
+    session_renewed_ns = 0
     next_request_ns = 0
+    newest_send_ns = 0
     while True:
+        if send_times_ns:
+            newest_send_ns = max(utc_now_ns(), send_times_ns[-1])
         for send_at_ns in send_times_ns:
             requests.append(asyncio.create_task(_request_mint_data(context, wallet, send_at_ns)))
         send_times_ns = []
         pending = {request for request in requests if not request.done()}
+        unanswered_limit_ns = (
+            newest_send_ns + PRIVATE_UNANSWERED_REQUEST_SECONDS * NANOSECONDS_PER_SECOND
+        )
+        can_overtake_newest = sign_in is None and len(requests) < min(
+            attempt_limit, PRIVATE_REQUEST_BURST
+        )
         await asyncio.wait(
             pending if sign_in is None else {*pending, sign_in},
+            timeout=(
+                max(0, unanswered_limit_ns - utc_now_ns()) / NANOSECONDS_PER_SECOND
+                if can_overtake_newest
+                else None
+            ),
             return_when=asyncio.FIRST_COMPLETED,
         )
         ensure_mint_not_expired(context.phase.ends_at)
@@ -598,8 +628,11 @@ async def _first_selected_stage_action(
                 return answer.result
         if sign_in is not None and sign_in.done():
             sign_in_ended_ns = utc_now_ns()
-            retry_delay_ms = 0 if sign_in.result() else retry_interval_ms
-            next_request_ns = sign_in_ended_ns + retry_delay_ms * NANOSECONDS_PER_MILLISECOND
+            next_request_ns = sign_in_ended_ns
+            if sign_in.result():
+                session_renewed_ns = sign_in_ended_ns
+            else:
+                next_request_ns += retry_interval_ms * NANOSECONDS_PER_MILLISECOND
             sign_in = None
         for answer in answers:
             retry_after_seconds: float | None = None
@@ -635,8 +668,12 @@ async def _first_selected_stage_action(
                     retry_after_seconds,
                 ),
             )
-        # An older request that hangs must not delay the next one, and it can still win.
-        if sign_in is None and requests[-1].done():
+        # A request that hangs or uses the old session must not delay the next; it can still win.
+        if sign_in is None and (
+            requests[-1].done()
+            or newest_send_ns < session_renewed_ns
+            or (can_overtake_newest and utc_now_ns() >= unanswered_limit_ns)
+        ):
             if len(requests) < attempt_limit:
                 send_times_ns = [next_request_ns]
             elif all(request.done() for request in requests):
@@ -678,6 +715,8 @@ async def _reauthenticate_during_launch(context: MintExecutionContext, wallet: s
                 wallet,
                 context.chain.chain_id,
                 context.metadata.slug,
+                request_timeout_seconds=PRIVATE_LAUNCH_REAUTHENTICATION_TIMEOUT_SECONDS
+                * OPENSEA_REQUEST_TIMEOUT_FRACTION,
             )
     except (ProtocolError, TimeoutError):
         return False
@@ -697,11 +736,12 @@ async def prepare_private_mint_connection(
     ) / NANOSECONDS_PER_SECOND
     if remaining_seconds <= 0:
         return
+    timeout_seconds = min(PRIVATE_CONNECTION_PREPARATION_TIMEOUT_SECONDS, remaining_seconds)
     try:
-        async with asyncio.timeout(
-            min(PRIVATE_CONNECTION_PREPARATION_TIMEOUT_SECONDS, remaining_seconds)
-        ):
-            await context.client.warm_mint_data_connection(context.metadata.slug)
+        async with asyncio.timeout(timeout_seconds):
+            await context.client.warm_mint_data_connection(
+                context.metadata.slug, timeout_seconds * OPENSEA_REQUEST_TIMEOUT_FRACTION
+            )
     except (ProtocolError, TimeoutError):
         # The mint request can establish its own connection if this optional check fails.
         return
